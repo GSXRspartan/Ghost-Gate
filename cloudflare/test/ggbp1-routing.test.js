@@ -5,7 +5,10 @@ import {
   ESMERALDA_GENESIS_HASH,
   EXPECTED_COMMITMENT_GENERATOR_FINGERPRINT,
   GGBP1_ALLOWED_METHODS,
+  GGBP1_CONNECT_METHOD,
   GGBP1_FORBIDDEN_METHODS,
+  GGBP1_PROOF_FORBIDDEN_METHODS,
+  connectGgbp1Wallet,
   bytesToBase64Url,
   bytesToHex,
   deriveOriginHash,
@@ -199,15 +202,99 @@ test("a provider without the request surface is refused before any API or wallet
   assert.equal(f.providerCalls.length, 0);
 });
 
-test("the recorder refuses a transaction/shield method before it reaches the wallet", async () => {
+test("the recorder refuses every forbidden proof-path method before it reaches the wallet", async () => {
+  for (const method of GGBP1_PROOF_FORBIDDEN_METHODS) {
+    const f = await fixture();
+    const recorder = recordingProvider(f.provider);
+    await assert.rejects(
+      recorder.request(method, { kind: "shield" }),
+      (e) => e.code === "forbidden-wallet-method" && /refusing wallet method/.test(e.message),
+    );
+    assert.equal(f.providerCalls.length, 0, `${method} must not reach the wallet`);
+  }
+});
+
+test("the explicit connection preflight asks only for an account and returns it", async () => {
+  const calls = [];
+  const trace = [];
+  const provider = {
+    async request({ method }) {
+      calls.push(method);
+      return ["otl_1a2b3c4d5e6f"];
+    },
+  };
+  const result = await connectGgbp1Wallet({ provider, trace });
+  assert.deepEqual(calls, [GGBP1_CONNECT_METHOD]);
+  assert.deepEqual(trace.map((entry) => entry.method), [GGBP1_CONNECT_METHOD]);
+  assert.equal(result.address, "otl_1a2b3c4d5e6f");
+  assert.deepEqual(result.accounts, ["otl_1a2b3c4d5e6f"]);
+});
+
+test("a declined connection is reported once, with no proof or fallback call", async () => {
+  const calls = [];
+  const trace = [];
+  const provider = {
+    async request({ method }) {
+      calls.push(method);
+      throw Object.assign(new Error("user declined"), { code: 4001 });
+    },
+  };
+  await assert.rejects(
+    connectGgbp1Wallet({ provider, trace }),
+    (e) => e.code === "connection-refused" && e.detail.providerCode === 4001,
+  );
+  assert.deepEqual(calls, [GGBP1_CONNECT_METHOD]);
+  assert.deepEqual(trace.map((entry) => entry.method), [GGBP1_CONNECT_METHOD]);
+});
+
+test("a connection answer without an account fails closed", async () => {
+  for (const answer of [[], [""], null, {}]) {
+    const trace = [];
+    await assert.rejects(
+      connectGgbp1Wallet({ provider: { async request() { return answer; } }, trace }),
+      (e) => e.code === "no-account",
+    );
+    assert.deepEqual(trace.map((entry) => entry.method), [GGBP1_CONNECT_METHOD]);
+  }
+});
+
+test("the proof recorder still refuses the connection method after Connect", async () => {
   const f = await fixture();
   const recorder = recordingProvider(f.provider);
   await assert.rejects(
-    recorder.request("tari_createTransactionRequest", { kind: "shield" }),
-    (e) => e.code === "forbidden-wallet-method" && /refusing wallet method/.test(e.message),
+    recorder.request(GGBP1_CONNECT_METHOD),
+    (e) => e.code === "forbidden-wallet-method",
   );
   assert.equal(f.providerCalls.length, 0);
 });
+
+test("an account change between proof steps aborts before the next wallet call", async () => {
+  const f = await fixture();
+  let active = true;
+  const provider = {
+    async request(args) {
+      const result = await f.provider.request(args);
+      if (args.method === "tari_getCapabilities") active = false;
+      return result;
+    },
+  };
+  await assert.rejects(
+    runGgbp1ProofFlow({
+      provider,
+      gate,
+      api: f.api,
+      origin: ORIGIN,
+      nowSeconds: NOW,
+      guard: async () => {
+        if (!active) throw Object.assign(new Error("account changed"), { code: "connection-lost" });
+      },
+    }),
+    (e) => e.code === "connection-lost",
+  );
+  assert.deepEqual(f.providerCalls.map((c) => c.method), ["tari_getCapabilities"]);
+  assert.equal(f.apiCalls.length, 0);
+});
+
 
 test("the wrong L1 network, genesis, origin or fingerprint is rejected before a challenge is requested", async () => {
   const cases = [
@@ -325,14 +412,21 @@ test("UI routing makes the L1 host show only the GGBP-1 path", () => {
 
 test("the Lab wires the strict module and hard-guards the L2 handlers", () => {
   const lab = readFileSync(new URL("../../web/lab/lab.js", import.meta.url), "utf8");
+  const index = readFileSync(new URL("../../web/lab/index.html", import.meta.url), "utf8");
   const routing = readFileSync(new URL("../../web/lab/ggbp1-routing.js", import.meta.url), "utf8");
   const provider = readFileSync(new URL("../../web/js/ghost/provider.js", import.meta.url), "utf8");
-  assert.match(lab, /import \{ gateUiMode, runGgbp1ProofFlow \} from "\/lab\/ggbp1-routing\.js";/);
+  assert.match(lab, /import \{ connectGgbp1Wallet, gateUiMode, runGgbp1ProofFlow \} from "\/lab\/ggbp1-routing\.js";/);
   assert.match(lab, /async function prove\(\)[\s\S]*gateUiMode\(gate, location\.hostname\) !== "l2"/);
   assert.match(lab, /async function proveCredential\(gate[\s\S]*Refusing L2 credential work for an L1 GGBP-1 gate/);
   assert.match(lab, /async function resumeProof\(\)[\s\S]*Resuming is an L2 credential operation/);
   assert.match(lab, /function renderGateModeVisibility\(gate\)/);
   assert.match(lab, /const ggbp1 = gates\.find\(\(g\) => g\.ggbp1TestAvailable === true && g\.proofMode === "xtm"\)/);
+  assert.match(index, /id="ggbp1-connect"/);
+  assert.match(index, /id="ggbp1-start"[^>]*disabled/);
+  assert.match(lab, /ggbp1Connect\.onclick = connectGgbp1WalletFromUi/);
+  assert.match(lab, /async function connectGgbp1WalletFromUi\(\)[\s\S]*connectGgbp1Wallet\(\{ provider: window\.tari \}\)/);
+  assert.match(lab, /if \(!state\.ggbp1Connection\.connected\) \{[\s\S]*CONNECT WALLET FIRST/);
+  assert.match(lab, /guard: ggbp1ConnectionGuard\(expectedAddress\)/);
   for (const forbidden of GGBP1_FORBIDDEN_METHODS) {
     assert.doesNotMatch(routing, new RegExp(`\\.request\\(\\s*["']${forbidden}["']`));
   }

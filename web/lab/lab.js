@@ -19,7 +19,7 @@ import { supportedProofModes, walletUsability, parseAmount, formatAmount, networ
 import { advanceTechnicalLifecycle, newTechnicalLifecycle, switchTechnicalView, technicalSummaryRows } from "/lab/technical-state.js";
 import { startMatrixEdges } from "/js/ghost/matrix-edges.js";
 import { connectButtonState, connectedWallet, disconnectedWallet, newWalletConnection, switchWalletView } from "/lab/wallet-connection-state.js";
-import { gateUiMode, runGgbp1ProofFlow } from "/lab/ggbp1-routing.js";
+import { connectGgbp1Wallet, gateUiMode, runGgbp1ProofFlow } from "/lab/ggbp1-routing.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -42,6 +42,11 @@ const state = {
     walletConnection: newWalletConnection(),
     walletConnectionAddress: null,
     walletConnectionUnsubscribe: null,
+    ggbp1Connecting: false,
+    ggbp1Proving: false,
+    ggbp1Connection: newWalletConnection(),
+    ggbp1ConnectionAddress: null,
+    ggbp1ConnectionUnsubscribe: null,
     technical: newTechnicalLifecycle(),
     bridgeStatus: "unavailable / not reported",
 };
@@ -357,13 +362,159 @@ function renderGateModeVisibility(gate) {
 }
 
 // ---------------------------------------------------------------- GGBP-1 v3 test
+function ggbp1SetStatus(kind, text) {
+    const status = $("ggbp1-connect-status");
+    if (!status) return;
+    status.classList.remove("ok", "warn", "bad");
+    if (kind) status.classList.add(kind);
+    status.textContent = text;
+}
+
 function renderGgbp1Card(gate) {
     const card = $("ggbp1-card");
     if (!card) return;
     const available = !!(gate && gate.proofMode === "xtm" && gate.network === 0x26 && gate.ggbp1TestAvailable === true);
     card.hidden = !available;
-    if (!available) return;
-    $("ggbp1-note").textContent = `L1 test gate ${gate.gateId}: prove at least ${formatAmount(gate.thresholdRaw, gate.divisibility)} ${gate.symbol || "tXTM"} on Esmeralda. This path calls only GGBP-1 v3 methods (capabilities, subject, balance proof) — it does not shield, spend or submit an L2 transaction. The bridge verifies the proof; if it has no authenticated L1 chain view it says so. No session or access grant is issued.`;
+    if (!available) {
+        renderGgbp1Connection();
+        return;
+    }
+    $("ggbp1-note").textContent = `L1 test gate ${gate.gateId}: prove at least ${formatAmount(gate.thresholdRaw, gate.divisibility)} ${gate.symbol || "tXTM"} on Esmeralda. Press Connect wallet once to authorize this site (it asks only for an account); then press Start. The proof path calls only GGBP-1 v3 capabilities, subject and balance-proof methods — it does not shield, spend or submit an L2 transaction. The bridge verifies the proof; if it has no authenticated L1 chain view it says so. No session or access grant is issued.`;
+    renderGgbp1Connection();
+}
+
+function renderGgbp1Connection() {
+    const connect = $("ggbp1-connect");
+    const start = $("ggbp1-start");
+    if (!connect || !start) return;
+    const gate = state.gate;
+    const available = !!(gate && gate.proofMode === "xtm" && gate.network === 0x26 && gate.ggbp1TestAvailable === true);
+    if (!available) {
+        connect.disabled = true;
+        start.disabled = true;
+        connect.textContent = "Connect wallet";
+        return;
+    }
+    if (state.ggbp1Connection.connected && !window.tari) {
+        forgetGgbp1Connection("The Tari wallet is no longer available. Connect wallet again before proving.", true);
+    }
+    const connected = state.ggbp1Connection.connected;
+    const busy = state.ggbp1Connecting || state.ggbp1Proving;
+    connect.disabled = busy || connected;
+    connect.textContent = state.ggbp1Connecting
+        ? "Waiting for Tari Universe…"
+        : connected ? "Wallet connected" : "Connect wallet";
+    connect.title = connected
+        ? "Tari Universe is connected for this page"
+        : "Connect Tari Universe explicitly; this is the only call that can prompt for site authorization";
+    start.disabled = busy || !connected;
+    start.title = connected
+        ? "Run the GGBP-1 v3 test; the wallet will ask before creating the proof"
+        : "Press Connect wallet first — no proof is requested before that";
+}
+
+function forgetGgbp1Connection(message, fromRender = false) {
+    if (typeof state.ggbp1ConnectionUnsubscribe === "function") state.ggbp1ConnectionUnsubscribe();
+    state.ggbp1ConnectionUnsubscribe = null;
+    state.ggbp1Connection = disconnectedWallet();
+    state.ggbp1ConnectionAddress = null;
+    if (message) ggbp1SetStatus("warn", message);
+    if (!fromRender) renderGgbp1Connection();
+}
+
+function watchGgbp1Connection() {
+    if (typeof state.ggbp1ConnectionUnsubscribe === "function") state.ggbp1ConnectionUnsubscribe();
+    state.ggbp1ConnectionUnsubscribe = null;
+    const provider = window.tari;
+    if (!provider) return;
+    const changed = (accounts) => {
+        if (!state.ggbp1Connection.connected) return;
+        if (Array.isArray(accounts) && accounts.includes(state.ggbp1ConnectionAddress)) return;
+        const reason = Array.isArray(accounts) && accounts.length
+            ? "Wallet account changed. Connect wallet again before proving; the GGBP-1 test is disabled."
+            : "Wallet disconnected. Connect wallet again before proving; the GGBP-1 test is disabled.";
+        forgetGgbp1Connection(reason);
+    };
+    let unsubscribe = null;
+    if (typeof provider.on === "function") {
+        try { unsubscribe = provider.on("accountsChanged", changed); } catch { /* optional event surface */ }
+    }
+    const onWindow = (event) => {
+        const detail = event && event.detail;
+        const accounts = detail && Array.isArray(detail.accounts) ? detail.accounts : detail;
+        changed(accounts);
+    };
+    window.addEventListener("tari#accountsChanged", onWindow);
+    state.ggbp1ConnectionUnsubscribe = () => {
+        if (typeof unsubscribe === "function") unsubscribe();
+        else if (typeof provider.removeListener === "function") provider.removeListener("accountsChanged", changed);
+        window.removeEventListener("tari#accountsChanged", onWindow);
+    };
+}
+
+function ggbp1ConnectionGuard(address) {
+    return async () => {
+        if (!state.ggbp1Connection.connected || state.ggbp1ConnectionAddress !== address) {
+            const error = new Error("Tari Universe authorization ended or the account changed. Connect wallet again before proving.");
+            error.code = "connection-lost";
+            throw error;
+        }
+    };
+}
+
+async function connectGgbp1WalletFromUi() {
+    if (state.ggbp1Connecting || state.ggbp1Proving || state.ggbp1Connection.connected) return;
+    const gate = state.gate;
+    if (!gate || gateUiMode(gate, location.hostname) !== "ggbp1") {
+        ggbp1ShowOutcome("denied", "WRONG FLOW", "This button connects only the GGBP-1 v3 L1 test. No wallet method was called.");
+        return;
+    }
+    state.ggbp1Connecting = true;
+    ggbp1SetStatus("warn", "Waiting for Tari Universe to approve this site…");
+    renderGgbp1Connection();
+    try {
+        if (!window.tari) {
+            await new Promise((resolve) => {
+                let settled = false;
+                const done = () => {
+                    if (settled) return;
+                    settled = true;
+                    window.removeEventListener("tari#initialized", done);
+                    resolve();
+                };
+                window.addEventListener("tari#initialized", done);
+                setTimeout(done, 1500);
+            });
+            if (!window.tari) {
+                ggbp1SetStatus("bad", "Tari Universe did not finish initializing within 1.5 seconds. It was not asked to connect; open this page inside Tari Universe and press Connect wallet again.");
+                return;
+            }
+        }
+        const result = await connectGgbp1Wallet({ provider: window.tari });
+        state.ggbp1Connection = connectedWallet("ggbp1");
+        state.ggbp1ConnectionAddress = result.address;
+        watchGgbp1Connection();
+        ggbp1SetStatus("ok", `Tari Universe connected as ${middleEllipsis(result.address, 44)}. No proof has been requested yet; press Start GGBP-1 test to ask the wallet for a balance proof.`);
+    } catch (e) {
+        forgetGgbp1Connection(null, true);
+        const providerCode = e && e.detail && e.detail.providerCode;
+        if (providerCode === 4001) {
+            ggbp1SetStatus("warn", "You declined the connection in Tari Universe. The GGBP-1 test stays disabled; nothing was requested from your wallet.");
+        } else if (providerCode === 4100) {
+            ggbp1SetStatus("warn", "Tari Universe is not connected to this site. Unlock the wallet, approve the site if prompted, then press Connect wallet again. No proof was requested.");
+        } else if (providerCode === 4200 || providerCode === -32601) {
+            ggbp1SetStatus("bad", "This Tari Universe build does not support the account-connection call. The GGBP-1 test stays disabled and no L2 fallback is attempted.");
+        } else if (e && e.code === "no-account") {
+            ggbp1SetStatus("bad", "Tari Universe returned no account address, so the site is not connected. Nothing was requested from your wallet.");
+        } else if (e && e.code === "unsupported-provider") {
+            ggbp1SetStatus("bad", "No Tari wallet is reachable from this page. Open the Lab inside Tari Universe Web; no L2 fallback is attempted.");
+        } else {
+            ggbp1SetStatus("bad", `Connection failed: ${e && e.message ? e.message : e}. The GGBP-1 test stays disabled.`);
+        }
+    } finally {
+        state.ggbp1Connecting = false;
+        renderGgbp1Connection();
+    }
 }
 
 // The strict GGBP-1 v3 flow, provider allowlist and all structural checks live in
@@ -382,9 +533,16 @@ function ggbp1ShowOutcome(kind, title, body, detail = "") {
 
 async function runGgbp1Test() {
     const gate = state.gate;
-    if (!gate) return;
-    const button = $("ggbp1-start");
-    if (button) button.disabled = true;
+    if (!gate || state.ggbp1Proving) return;
+    if (!state.ggbp1Connection.connected) {
+        ggbp1ShowOutcome("denied", "CONNECT WALLET FIRST",
+            "Press Connect wallet to authorize this site. No capability, subject or proof request was made, and no L2 fallback is attempted.");
+        renderGgbp1Connection();
+        return;
+    }
+    const expectedAddress = state.ggbp1ConnectionAddress;
+    state.ggbp1Proving = true;
+    renderGgbp1Connection();
     $("ggbp1-outcome").hidden = true;
     try {
         const result = await runGgbp1ProofFlow({
@@ -392,10 +550,12 @@ async function runGgbp1Test() {
             gate,
             api,
             origin: location.origin,
+            guard: ggbp1ConnectionGuard(expectedAddress),
         });
         ggbp1ShowOutcome(result.verdict.kind, result.verdict.title, result.verdict.body, result.verdict.detail);
     } catch (e) {
         const code = e && e.code;
+        const providerCode = e && e.detail && e.detail.providerCode;
         const titles = {
             "unsupported-provider": "GGBP-1 NOT AVAILABLE",
             "unsupported-capability": "GGBP-1 NOT AVAILABLE IN THIS WALLET",
@@ -413,14 +573,21 @@ async function runGgbp1Test() {
             "forbidden-wallet-method": "BLOCKED WALLET METHOD",
             "challenge-refused": "NO CHALLENGE",
             "verify-refused": "VERIFICATION REFUSED",
+            "connection-lost": "CONNECT WALLET AGAIN",
         };
-        const providerCode = e && e.detail && e.detail.providerCode;
+        if (code === "connection-lost") {
+            forgetGgbp1Connection("Tari Universe authorization ended or the account changed between proof steps. Connect wallet again; the GGBP-1 test is disabled.");
+        } else if (code === "unsupported-provider" || providerCode === 4100) {
+            forgetGgbp1Connection("Tari Universe authorization ended. Connect wallet again before proving; the GGBP-1 test is disabled.");
+        }
+        const title = providerCode === 4100 ? "WALLET CONNECTION EXPIRED" : (titles[code] || "GGBP-1 TEST FAILED");
         ggbp1ShowOutcome("denied",
-            titles[code] || "GGBP-1 TEST FAILED",
+            title,
             e && e.message ? e.message : String(e),
             providerCode !== undefined ? `wallet error code ${providerCode}; nothing was submitted` : "");
     } finally {
-        if (button) button.disabled = false;
+        state.ggbp1Proving = false;
+        renderGgbp1Connection();
     }
 }
 
@@ -1691,6 +1858,8 @@ function renderExport() {
     renderTerminalEmpty($("term-log"), null, true);
     startMatrixEdges();
     $("connect-wallet").onclick = connectWallet;
+    const ggbp1Connect = $("ggbp1-connect");
+    if (ggbp1Connect) ggbp1Connect.onclick = connectGgbp1WalletFromUi;
     // The status strip is the first thing a judge reads; refresh it quietly so a walletd that
     // comes up (or dies) is reflected without a manual reload.
     await refreshStatus();

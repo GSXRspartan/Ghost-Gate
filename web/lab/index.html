@@ -101,8 +101,13 @@
                 <section class="card" id="ggbp1-card" hidden>
                     <h2><span class="n">G</span>GGBP-1 v3 L1 test (Esmeralda tXTM)</h2>
                     <p class="sub" id="ggbp1-note">Experimental, test-only. The wallet produces a GGBP-1 v3 balance proof; the bridge verifies it and returns a labelled verdict. No session, access grant, or Telegram authorization is issued.</p>
+                    <div class="wallet-connect">
+                        <button class="cta" id="ggbp1-connect" type="button">Connect wallet</button>
+                        <p class="sub">Explicit connection only: asks Tari Universe for an account and nothing else. No seed or private key is requested, and no proof is sent until you press Start.</p>
+                    </div>
+                    <p class="wallet-pill" id="ggbp1-connect-status" role="status">Connect Tari Universe first. The GGBP-1 test stays disabled until this site is authorized.</p>
                     <div class="actions">
-                        <button class="cta" id="ggbp1-start">Start GGBP-1 test</button>
+                        <button class="cta" id="ggbp1-start" type="button" disabled>Start GGBP-1 test</button>
                     </div>
                     <div class="outcome" id="ggbp1-outcome" hidden>
                         <div class="verdict" id="ggbp1-outcome-title"></div>

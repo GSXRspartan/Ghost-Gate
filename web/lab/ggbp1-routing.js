@@ -36,12 +36,23 @@ export const GGBP1_ALLOWED_METHODS = Object.freeze([
     "tari_requestBalanceProof",
 ]);
 
+/** The one method the explicit Connect Wallet preflight may call. It is never allowed later in
+ *  the proof flow: the recorder below still rejects it there. */
+export const GGBP1_CONNECT_METHOD = "tari_requestAccounts";
+
+/** Methods the proof path must never call. `tari_requestAccounts` is deliberately absent: it is
+ *  permitted only for the explicit, user-initiated connection step. */
 export const GGBP1_FORBIDDEN_METHODS = Object.freeze([
-    "tari_requestAccounts",
     "tari_createTransactionRequest",
     "tari_submitTransactionRequest",
     "tari_signAndSubmitTransaction",
     "tari_signOwnershipChallenge",
+]);
+
+/** Everything the proof recorder refuses, including the connection method. */
+export const GGBP1_PROOF_FORBIDDEN_METHODS = Object.freeze([
+    GGBP1_CONNECT_METHOD,
+    ...GGBP1_FORBIDDEN_METHODS,
 ]);
 
 const L1_ONLY_HOSTS = new Set(["labs-ggbp1.ghostgate.boo"]);
@@ -369,11 +380,44 @@ export function validateVerdict(verdict, { gate } = {}) {
 }
 
 /**
+ * The explicit Connect Wallet preflight. It asks the wallet for an account and nothing else:
+ * no capability read, no balance, no subject, no proof, no transaction. Calling this function is
+ * only valid from a user gesture; it never retries and never falls back.
+ */
+export async function connectGgbp1Wallet({ provider, trace = [] } = {}) {
+    if (!provider || typeof provider.request !== "function") {
+        fail("unsupported-provider",
+            "this wallet does not expose the Tari request interface. Open the Lab in Tari Universe Web; no L2 fallback is attempted.");
+    }
+    trace.push({ method: GGBP1_CONNECT_METHOD, params: null });
+    let accounts;
+    try {
+        accounts = await provider.request({ method: GGBP1_CONNECT_METHOD });
+    } catch (error) {
+        throw new Ggbp1FlowError(
+            "connection-refused",
+            `the wallet refused ${GGBP1_CONNECT_METHOD}: ${error && error.message ? error.message : error}`,
+            { providerCode: error && error.code, method: GGBP1_CONNECT_METHOD },
+        );
+    }
+    const list = Array.isArray(accounts)
+        ? accounts.filter((account) => typeof account === "string" && account.trim())
+        : (typeof accounts === "string" && accounts.trim() ? [accounts] : []);
+    if (!list.length) {
+        fail("no-account", "the wallet returned no account address, so it is not connected.");
+    }
+    return { address: list[0], accounts: list, trace };
+}
+
+/**
  * Wrap a wallet provider in a recorder that allows only the three GGBP-1 discovery/proof
  * methods. Any spending, transaction-request or L2 ownership method throws before it can reach
  * the wallet, so a mis-wired page cannot produce a shield prompt through this path.
+ *
+ * `guard` runs before each allowed wallet call so the page can invalidate an in-flight flow if
+ * the account changes or the connection is lost between steps.
  */
-export function recordingProvider(provider, trace = []) {
+export function recordingProvider(provider, trace = [], guard = null) {
     if (!provider || typeof provider.request !== "function") {
         fail("unsupported-provider",
             "this wallet does not expose the GGBP-1 request interface. Open the Lab in Tari Universe Web; the page will not fall back to an L2 transaction.");
@@ -385,6 +429,7 @@ export function recordingProvider(provider, trace = []) {
                 fail("forbidden-wallet-method",
                     `refusing wallet method ${method}: the GGBP-1 test may call only capability, subject and balance-proof methods`);
             }
+            if (guard) await guard(method);
             trace.push({ method, params });
             try {
                 return await provider.request({ method, params });
@@ -399,12 +444,13 @@ export function recordingProvider(provider, trace = []) {
     };
 }
 
-export async function runGgbp1ProofFlow({ provider, gate, api, origin, nowSeconds, trace = [] }) {
+export async function runGgbp1ProofFlow({ provider, gate, api, origin, nowSeconds, trace = [], guard = null }) {
     const selected = validateGateMetadata(gate);
-    const wallet = recordingProvider(provider, trace);
+    const wallet = recordingProvider(provider, trace, guard);
     const caps = await wallet.request("tari_getCapabilities");
     validateCapability(caps);
     const subject = await validateSubject(await wallet.request("tari_getBalanceProofSubject"), { origin });
+    if (guard) await guard("challenge");
     const challengeResponse = await api(`/gate/${encodeURIComponent(selected.gateId)}/ggbp1/challenge`, {
         method: "POST",
         body: JSON.stringify({ originHash: subject.originHash, subjectPublicKey: subject.publicKey }),
@@ -426,6 +472,7 @@ export async function runGgbp1ProofFlow({ provider, gate, api, origin, nowSecond
         challenge: bytesToBase64Url(challenge.bytes),
     });
     const validatedProof = validateProofResult(proof, { challengeBytes: challenge.bytes });
+    if (guard) await guard("verify");
     const verifyResponse = await api(`/gate/${encodeURIComponent(selected.gateId)}/ggbp1/verify`, {
         method: "POST",
         body: JSON.stringify({ responseHex: validatedProof.responseHex }),

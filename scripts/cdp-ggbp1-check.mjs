@@ -11,15 +11,17 @@
  * Usage: node cdp-ggbp1-check.mjs <cdp-port> [lab-url]
  */
 
+import { createHash } from "node:crypto";
+
 const PORT = process.argv[2] || process.env.CDP_PORT;
 const LAB = process.argv[3] || "https://labs-ggbp1.ghostgate.boo/lab";
-const ORIGIN = "https://labs-ggbp1.ghostgate.boo";
+const ORIGIN = new URL(LAB).origin;
+const ORIGIN_HASH = createHash("sha256").update(`GGBP1/origin${ORIGIN}`).digest("hex");
 const GENESIS = "3c3681ad318eb54ca3f3e8aed79d3d207d94a5291aec84ba1a0b628633db3621";
 const FINGERPRINT = "fc58a9e61d534716c69eac3ad05769abd14db82fffeab32a06ef905a604a0a49";
-const ORIGIN_HASH = "eb378962e5c725177257ca7eeebaa2416c7d9cb999457a825f8e57898cae7932";
 const SUBJECT_KEY = "bce83f8ba5dd2fa572864c24ba1810f9522bc6004afe95877ac73241cafdab42";
+const ACCOUNT = "otl_1a2b3c4d5e6f77889900aabbccddeeff";
 const FORBIDDEN = [
-  "tari_requestAccounts",
   "tari_createTransactionRequest",
   "tari_submitTransactionRequest",
   "tari_signAndSubmitTransaction",
@@ -104,13 +106,52 @@ const MOCK = `
     };
   }
 
+  let connected = false;
+  let accounts = [${JSON.stringify(ACCOUNT)}];
+  const listeners = Object.create(null);
+  window.__ggAccounts = accounts.slice();
+  window.__ggConnected = false;
+  window.__ggEmitAccountsChanged = (next) => {
+    accounts = Array.isArray(next) ? next.slice() : [];
+    window.__ggAccounts = accounts.slice();
+    for (const handler of (listeners.accountsChanged || []).slice()) handler(accounts.slice());
+  };
+
   window.tari = {
     isTariWallet: true,
+    on(event, handler) {
+      (listeners[event] = listeners[event] || []).push(handler);
+      return () => { listeners[event] = (listeners[event] || []).filter((h) => h !== handler); };
+    },
     request(args) {
       const method = args && args.method;
       const params = (args && args.params) || null;
       window.__ggWalletCalls.push({ method, params });
+      if (method === "tari_requestAccounts") {
+        if (scenario === "connect-reject") {
+          return Promise.reject(Object.assign(new Error("mock: user declined the connection"), { code: 4001 }));
+        }
+        if (scenario === "connect-unsupported") {
+          return Promise.reject(Object.assign(new Error("mock: account connection unsupported"), { code: 4200 }));
+        }
+        if (scenario === "connect-no-account") {
+          connected = false;
+          window.__ggConnected = false;
+          return Promise.resolve([]);
+        }
+        connected = true;
+        window.__ggConnected = true;
+        return Promise.resolve(accounts.slice());
+      }
+      if (!connected) {
+        return Promise.reject(Object.assign(new Error("Not connected — call connect() first"), { code: 4100 }));
+      }
       if (method === "tari_getCapabilities") {
+        if (scenario === "expired-connection") {
+          connected = false;
+          window.__ggConnected = false;
+          return Promise.reject(Object.assign(new Error("mock: authorization expired"), { code: 4100 }));
+        }
         if (scenario === "no-capability") return Promise.resolve({ shieldFunds: true });
         if (scenario === "wrong-network") {
           return Promise.resolve({
@@ -223,6 +264,17 @@ async function loadScenario(scenario) {
   await sleep(400);
 }
 
+async function connectAndWait() {
+  await evaluate(`document.getElementById("ggbp1-connect").click()`);
+  await sleep(150);
+  for (let i = 0; i < 40; i++) {
+    const current = await state();
+    if (!/Waiting/.test(`${current.connectLabel} ${current.connectStatus}`)) return current;
+    await sleep(100);
+  }
+  return state();
+}
+
 async function clickAndWait() {
   await evaluate(`document.getElementById("ggbp1-start").click()`);
   for (let i = 0; i < 80; i++) {
@@ -252,11 +304,23 @@ async function state() {
     gateOptions: document.getElementById("gate-select") ? [...document.getElementById("gate-select").options].map((o) => o.value) : [],
     cardHidden: document.getElementById("ggbp1-card") ? document.getElementById("ggbp1-card").hidden : null,
     note: document.getElementById("ggbp1-note") ? document.getElementById("ggbp1-note").textContent : "",
+    startDisabled: document.getElementById("ggbp1-start") ? document.getElementById("ggbp1-start").disabled : null,
+    connectDisabled: document.getElementById("ggbp1-connect") ? document.getElementById("ggbp1-connect").disabled : null,
+    connectLabel: document.getElementById("ggbp1-connect") ? document.getElementById("ggbp1-connect").textContent : "",
+    connectStatus: document.getElementById("ggbp1-connect-status") ? document.getElementById("ggbp1-connect-status").textContent : "",
+    connectStatusClass: document.getElementById("ggbp1-connect-status") ? document.getElementById("ggbp1-connect-status").className : "",
+    connected: window.__ggConnected === true,
+    accounts: window.__ggAccounts || [],
   })`);
 }
 
 function onlyAllowedCalls(calls) {
-  return calls.every((method) => ["tari_getCapabilities", "tari_getBalanceProofSubject", "tari_requestBalanceProof"].includes(method));
+  return calls.every((method) => [
+    "tari_requestAccounts",
+    "tari_getCapabilities",
+    "tari_getBalanceProofSubject",
+    "tari_requestBalanceProof",
+  ].includes(method));
 }
 
 function noForbidden(calls) {
@@ -267,13 +331,28 @@ async function main() {
   await connect();
   await send("Page.addScriptToEvaluateOnNewDocument", { source: MOCK });
 
-  console.log("\n== A. valid ggbp1xtm flow ==");
+  console.log("\n== A. valid ggbp1xtm flow with explicit connection ==");
   await loadScenario("valid");
   const before = await state();
   check("only ggbp1xtm is offered", JSON.stringify(before.gateOptions) === JSON.stringify(["ggbp1xtm"]), before.gateOptions.join(","));
   check("GGBP-1 test card is visible", before.cardHidden === false, `hidden=${before.cardHidden}`);
   check("card names the GGBP-1-only boundary", /does not shield, spend or submit/.test(before.note));
-  check("no wallet method is called before the user clicks", before.calls.length === 0, before.calls.join(","));
+  check("zero wallet calls on page load", before.calls.length === 0, before.calls.join(","));
+  check("wallet is not connected on page load", before.connected === false, String(before.connected));
+  check("proof action is disabled before Connect", before.startDisabled === true, `disabled=${before.startDisabled}`);
+  check("Connect is enabled before any prompt", before.connectDisabled === false, `disabled=${before.connectDisabled}`);
+
+  const connected = await connectAndWait();
+  check("exactly one explicit connection request was made", JSON.stringify(connected.calls) === JSON.stringify(["tari_requestAccounts"]), connected.calls.join(" -> "));
+  check("connection status names the connected account", /connected as/.test(connected.connectStatus), connected.connectStatus);
+  check("proof action is enabled only after Connect", connected.startDisabled === false, `disabled=${connected.startDisabled}`);
+  check("Connect is disabled once connected", connected.connectDisabled === true, `disabled=${connected.connectDisabled}`);
+  check("no challenge is requested before Start", !connected.fetches.some((entry) => entry.startsWith("POST ")), connected.fetches.join(" | "));
+
+  await evaluate(`document.getElementById("ggbp1-connect").click()`);
+  await sleep(150);
+  const afterReconnectClick = await state();
+  check("a second Connect click while connected sends no request", afterReconnectClick.calls.length === 1, afterReconnectClick.calls.join(","));
 
   const outcome = await clickAndWait();
   const after = await state();
@@ -281,9 +360,10 @@ async function main() {
   check("outcome is explicitly chain-unverified", !!outcome && /L1 CHAIN UNVERIFIED/.test(outcome.title), outcome ? outcome.title : "");
   check("outcome is explicitly non-authorizing", !!outcome && /authorized=false/.test(outcome.detail) && /session=null/.test(outcome.detail), outcome ? outcome.detail : "");
   check("outcome gives no access grant", !!outcome && !/ACCESS GRANTED/i.test(`${outcome.title} ${outcome.body}`));
-  check("wallet calls are exactly capabilities -> subject -> balance proof",
-    JSON.stringify(after.calls) === JSON.stringify(["tari_getCapabilities", "tari_getBalanceProofSubject", "tari_requestBalanceProof"]),
+  check("wallet calls are exactly connect -> capabilities -> subject -> balance proof",
+    JSON.stringify(after.calls) === JSON.stringify(["tari_requestAccounts", "tari_getCapabilities", "tari_getBalanceProofSubject", "tari_requestBalanceProof"]),
     after.calls.join(" -> "));
+  check("all wallet calls stay on the connection/GGBP-1 surface", onlyAllowedCalls(after.calls), after.calls.join(","));
   check("no forbidden wallet method is reachable", noForbidden(after.calls), after.calls.join(","));
   check("no L2 credential/prove path is used",
     !after.fetches.some((entry) => /\/gate\/ggbp1lab\/(credential|prove|challenge)/.test(entry))
@@ -308,38 +388,100 @@ async function main() {
       && String(verifyPost.responseHex).includes(expectedEcho),
     verifyPost ? String(verifyPost.responseHex).slice(0, 16) : "no verify body");
 
-  console.log("\n== B. missing capability fails closed ==");
+  console.log("\n== B. connection rejection is safe ==");
+  await loadScenario("connect-reject");
+  const rejectBefore = await state();
+  check("rejection scenario also makes zero calls on load", rejectBefore.calls.length === 0, rejectBefore.calls.join(","));
+  const rejected = await connectAndWait();
+  const rejectState = await state();
+  check("declined connection made exactly one request", JSON.stringify(rejectState.calls) === JSON.stringify(["tari_requestAccounts"]), rejectState.calls.join(","));
+  check("declined connection is reported honestly", /declined/.test(rejectState.connectStatus), rejectState.connectStatus);
+  check("declined connection leaves proof disabled", rejectState.startDisabled === true, `disabled=${rejectState.startDisabled}`);
+  check("declined connection leaves Connect retryable", rejectState.connectDisabled === false, `disabled=${rejectState.connectDisabled}`);
+  check("declined connection makes no server challenge", rejectState.fetches.filter((entry) => entry.startsWith("POST ")).length === 0, rejectState.fetches.join(" | "));
+  check("no proof method follows a rejected connection", !rejectState.calls.includes("tari_requestBalanceProof"), rejectState.calls.join(","));
+
+  console.log("\n== C. unsupported connection is safe ==");
+  await loadScenario("connect-unsupported");
+  await connectAndWait();
+  const unsupported = await state();
+  check("unsupported account connection is named", /does not support/.test(unsupported.connectStatus), unsupported.connectStatus);
+  check("unsupported connection leaves proof disabled", unsupported.startDisabled === true, `disabled=${unsupported.startDisabled}`);
+  check("unsupported connection makes no challenge", unsupported.fetches.filter((entry) => entry.startsWith("POST ")).length === 0, unsupported.fetches.join(" | "));
+
+  console.log("\n== D. connection without an account is refused ==");
+  await loadScenario("connect-no-account");
+  await connectAndWait();
+  const noAccount = await state();
+  check("no-account answer is refused", /no account address/.test(noAccount.connectStatus), noAccount.connectStatus);
+  check("no-account answer leaves proof disabled", noAccount.startDisabled === true, `disabled=${noAccount.startDisabled}`);
+  check("no-account answer makes no challenge", noAccount.fetches.filter((entry) => entry.startsWith("POST ")).length === 0, noAccount.fetches.join(" | "));
+
+  console.log("\n== E. account switch invalidates the connection ==");
+  await loadScenario("valid");
+  const switchedFrom = await connectAndWait();
+  check("account switch scenario starts connected", switchedFrom.startDisabled === false, `disabled=${switchedFrom.startDisabled}`);
+  await evaluate(`window.__ggEmitAccountsChanged(${JSON.stringify([ACCOUNT])})`);
+  await sleep(150);
+  const sameAccount = await state();
+  check("same-account event keeps the proof action enabled", sameAccount.startDisabled === false, `disabled=${sameAccount.startDisabled}`);
+  await evaluate(`window.__ggEmitAccountsChanged(${JSON.stringify(["otl_new_account_000000000000000000000000"])})`);
+  await sleep(150);
+  const switched = await state();
+  check("changed account disables the proof action", switched.startDisabled === true, `disabled=${switched.startDisabled}`);
+  check("changed account requires an explicit reconnect", /Connect wallet/.test(switched.connectLabel) && switched.connectDisabled === false, `${switched.connectLabel}, disabled=${switched.connectDisabled}`);
+  check("changed account is stated in the status", /account changed/i.test(switched.connectStatus), switched.connectStatus);
+  check("changed account makes no new wallet request", switched.calls.length === 1, switched.calls.join(","));
+  check("changed account makes no server challenge", switched.fetches.filter((entry) => entry.startsWith("POST ")).length === 0, switched.fetches.join(" | "));
+
+  console.log("\n== F. expired connection fails closed ==");
+  await loadScenario("expired-connection");
+  const expiredConnected = await connectAndWait();
+  check("connection succeeds before expiry", expiredConnected.startDisabled === false, `disabled=${expiredConnected.startDisabled}`);
+  const expired = await clickAndWait();
+  const expiredState = await state();
+  check("expired authorization is named", !!expired && /WALLET CONNECTION EXPIRED/.test(expired.title), expired ? expired.title : "no outcome");
+  check("expired authorization requires reconnect", expiredState.startDisabled === true && /Connect wallet/.test(expiredState.connectLabel), `${expiredState.connectLabel}, disabled=${expiredState.startDisabled}`);
+  check("expired authorization never requests a proof", !expiredState.calls.includes("tari_requestBalanceProof"), expiredState.calls.join(","));
+  check("expired authorization makes no server challenge", expiredState.fetches.filter((entry) => entry.startsWith("POST ")).length === 0, expiredState.fetches.join(" | "));
+
+  console.log("\n== G. missing capability fails closed ==");
   await loadScenario("no-capability");
+  await connectAndWait();
   const noCap = await clickAndWait();
   const noCapState = await state();
   check("missing GGBP-1 capability is named", !!noCap && /GGBP-1 NOT AVAILABLE/.test(noCap.title), noCap ? noCap.title : "no outcome");
-  check("missing capability calls only tari_getCapabilities", JSON.stringify(noCapState.calls) === JSON.stringify(["tari_getCapabilities"]), noCapState.calls.join(","));
+  check("missing capability calls connect then only tari_getCapabilities", JSON.stringify(noCapState.calls) === JSON.stringify(["tari_requestAccounts", "tari_getCapabilities"]), noCapState.calls.join(","));
   check("missing capability makes no API request", noCapState.fetches.filter((entry) => entry.startsWith("POST ")).length === 0, noCapState.fetches.join(" | "));
 
-  console.log("\n== C. wrong network fails closed ==");
+  console.log("\n== H. wrong network fails closed ==");
   await loadScenario("wrong-network");
+  await connectAndWait();
   const wrongNet = await clickAndWait();
   const wrongNetState = await state();
   check("wrong-network wallet is refused", !!wrongNet && /WRONG NETWORK/.test(wrongNet.title), wrongNet ? wrongNet.title : "no outcome");
   check("wrong network never asks for a subject or proof", !wrongNetState.calls.includes("tari_getBalanceProofSubject") && !wrongNetState.calls.includes("tari_requestBalanceProof"), wrongNetState.calls.join(","));
 
-  console.log("\n== D. wrong origin fails closed ==");
+  console.log("\n== I. wrong origin fails closed ==");
   await loadScenario("wrong-origin");
+  await connectAndWait();
   const wrongOrigin = await clickAndWait();
   const wrongOriginState = await state();
   check("wrong origin is refused", !!wrongOrigin && /ORIGIN MISMATCH/.test(wrongOrigin.title), wrongOrigin ? wrongOrigin.title : "no outcome");
   check("wrong origin never requests a proof", !wrongOriginState.calls.includes("tari_requestBalanceProof"), wrongOriginState.calls.join(","));
 
-  console.log("\n== E. L2 artifact cannot become an L1 proof ==");
+  console.log("\n== J. L2 artifact cannot become an L1 proof ==");
   await loadScenario("l2-proof");
+  await connectAndWait();
   const l2 = await clickAndWait();
   const l2State = await state();
   check("L2 transaction artifact is refused as a wallet response", !!l2 && /MALFORMED WALLET RESPONSE/.test(l2.title), l2 ? l2.title : "no outcome");
   check("L2 artifact never reaches the verify route", !l2State.fetches.some((entry) => /\/ggbp1\/verify$/.test(entry)), l2State.fetches.join(" | "));
   check("no transaction method was called", noForbidden(l2State.calls), l2State.calls.join(","));
 
-  console.log("\n== F. authorizing verdict is refused ==");
+  console.log("\n== K. authorizing verdict is refused ==");
   await loadScenario("unsafe-verdict");
+  await connectAndWait();
   const unsafe = await clickAndWait();
   const unsafeState = await state();
   check("authorizing/session verdict is refused", !!unsafe && /UNSAFE BRIDGE VERDICT/.test(unsafe.title), unsafe ? unsafe.title : "no outcome");
