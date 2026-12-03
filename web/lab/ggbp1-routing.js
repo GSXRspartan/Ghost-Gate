@@ -1,0 +1,440 @@
+/**
+ * GGBP-1 v3 L1 routing — strict, fail-closed, and DOM-free.
+ *
+ * This module exists because the staging Lab exposed an L2 credential gate whose display symbol
+ * was `tXTM`. Selecting it and pressing the ordinary "Prove access" button ran the L2 shield
+ * flow (a `tari_createTransactionRequest` with `kind: "shield"`), then reported the L2 verdict
+ * as "1 tXTM". No GGBP-1 method was ever called.
+ *
+ * The rules enforced here:
+ *   - only a gate advertised as an Esmeralda Minotari XTM test gate may run this flow;
+ *   - only `tari_getCapabilities`, `tari_getBalanceProofSubject` and
+ *     `tari_requestBalanceProof` may be called;
+ *   - subject, origin, genesis, gate id, threshold, expiry, challenge bytes and the GGBP1R
+ *     response prefix are all checked before the verifier is asked;
+ *   - the verdict must be non-authorizing (`authorized:false`, `session:null`) and is reported
+ *     as chain-unverified unless the bridge really authenticated L1 chain evidence.
+ *
+ * There is deliberately no L2 fallback. A wallet without GGBP-1 support fails closed.
+ */
+
+export const GGBP1_NETWORK = 0x26;
+export const GGBP1_NETWORK_NAME = "esmeralda";
+export const GGBP1_VERSION = 3;
+export const GGBP1_CHALLENGE_BYTES = 223;
+export const GGBP1_WIRE_MAGIC = "GGBP1R";
+export const GGBP1_CHALLENGE_MAGIC = "GGBP1";
+
+export const ESMERALDA_GENESIS_HASH =
+    "3c3681ad318eb54ca3f3e8aed79d3d207d94a5291aec84ba1a0b628633db3621";
+export const EXPECTED_COMMITMENT_GENERATOR_FINGERPRINT =
+    "fc58a9e61d534716c69eac3ad05769abd14db82fffeab32a06ef905a604a0a49";
+
+export const GGBP1_ALLOWED_METHODS = Object.freeze([
+    "tari_getCapabilities",
+    "tari_getBalanceProofSubject",
+    "tari_requestBalanceProof",
+]);
+
+export const GGBP1_FORBIDDEN_METHODS = Object.freeze([
+    "tari_requestAccounts",
+    "tari_createTransactionRequest",
+    "tari_submitTransactionRequest",
+    "tari_signAndSubmitTransaction",
+    "tari_signOwnershipChallenge",
+]);
+
+const L1_ONLY_HOSTS = new Set(["labs-ggbp1.ghostgate.boo"]);
+
+export class Ggbp1FlowError extends Error {
+    constructor(code, message, detail) {
+        super(message);
+        this.name = "Ggbp1FlowError";
+        this.code = code;
+        this.detail = detail;
+    }
+}
+
+function fail(code, message, detail) {
+    throw new Ggbp1FlowError(code, message, detail);
+}
+
+function asHex(value) {
+    if (typeof value === "string") return value.toLowerCase();
+    if (value instanceof Uint8Array) return bytesToHex(value);
+    if (Array.isArray(value)) return bytesToHex(Uint8Array.from(value));
+    if (value && typeof value === "object" && value.data) return asHex(value.data);
+    return "";
+}
+
+export function bytesToHex(bytes) {
+    return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function hexToBytes(hex) {
+    const clean = String(hex || "").trim().toLowerCase();
+    if (clean.length % 2 || !/^[0-9a-f]*$/.test(clean)) {
+        fail("bad-hex", "the value is not a hexadecimal string");
+    }
+    const out = new Uint8Array(clean.length / 2);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    return out;
+}
+
+export function bytesToBase64Url(bytes) {
+    let binary = "";
+    for (const b of bytes) binary += String.fromCharCode(b);
+    return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+export function base64UrlToBytes(value) {
+    const s = String(value || "").replace(/-/g, "+").replace(/_/g, "/");
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(s)) fail("bad-base64url", "the wallet returned a malformed proof string");
+    let padded = s;
+    while (padded.length % 4) padded += "=";
+    let binary;
+    try {
+        binary = atob(padded);
+    } catch {
+        fail("bad-base64url", "the wallet returned a malformed proof string");
+    }
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+    return out;
+}
+
+async function sha256(bytes) {
+    if (!globalThis.crypto || !globalThis.crypto.subtle) {
+        fail("no-webcrypto", "this browser cannot compute the GGBP-1 origin binding");
+    }
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+    return new Uint8Array(digest);
+}
+
+const encoder = new TextEncoder();
+
+/** The wallet's documented origin binding: SHA-256("GGBP1/origin" ‖ window origin). */
+export async function deriveOriginHash(origin) {
+    const exact = String(origin || "");
+    if (!exact) fail("wrong-origin", "the page origin is unavailable, so the GGBP-1 origin binding cannot be checked");
+    return bytesToHex(await sha256(encoder.encode(`GGBP1/origin${exact}`)));
+}
+
+/** The 16-byte gate identity the wallet carries opaquely; Ghost Gate derives it from the id. */
+export async function gateIdBytes(gateId) {
+    const digest = await sha256(encoder.encode(`ghost-gate.ggbp1.gate-id.v1${String(gateId || "")}`));
+    return bytesToHex(digest.slice(0, 16));
+}
+
+/** The stable configuration version derived from gate id + threshold + network. */
+export async function gateConfigurationVersion(gateId, thresholdRaw, network) {
+    const threshold = BigInt(thresholdRaw);
+    const prefix = encoder.encode("ghost-gate.ggbp1.gate-configuration-version.v1");
+    const gate = encoder.encode(String(gateId || ""));
+    const buf = new Uint8Array(prefix.length + gate.length + 8 + 1);
+    buf.set(prefix, 0);
+    buf.set(gate, prefix.length);
+    const view = new DataView(buf.buffer, prefix.length + gate.length, 9);
+    view.setBigUint64(0, threshold, true);
+    view.setUint8(8, Number(network));
+    const digest = await sha256(buf);
+    return bytesToHex(digest.slice(0, 8));
+}
+
+export function normalizeNetwork(value) {
+    if (value === GGBP1_NETWORK || value === 38) return GGBP1_NETWORK_NAME;
+    const text = String(value ?? "").trim().toLowerCase();
+    if (text === "esmeralda" || text === "38" || text === "0x26" || text === "26") return GGBP1_NETWORK_NAME;
+    return null;
+}
+
+export function gateUiMode(gate, hostname) {
+    if (gate && gate.ggbp1TestAvailable === true) return "ggbp1";
+    const host = String(hostname || "");
+    const symbol = String(gate && gate.symbol ? gate.symbol : "").toLowerCase();
+    if (gate && gate.proofMode === "credential" && (symbol === "txtm" || (L1_ONLY_HOSTS.has(host) && Number(gate.network) === GGBP1_NETWORK))) {
+        return "l1-blocked";
+    }
+    if (gate && gate.activatable === true) return "l2";
+    return "blocked";
+}
+
+export function validateGateMetadata(gate) {
+    if (!gate || typeof gate !== "object") fail("wrong-gate", "no gate is selected");
+    if (typeof gate.gateId !== "string" || !gate.gateId || gate.gateId.length > 64) {
+        fail("wrong-gate", "the selected gate has no usable id");
+    }
+    if (gate.proofMode !== "xtm") {
+        fail("wrong-gate", `this gate is ${gate.proofMode || "unknown"}, not an Esmeralda L1 XTM gate; the GGBP-1 test is not available for it`);
+    }
+    if (Number(gate.network) !== GGBP1_NETWORK) {
+        fail("wrong-network", "this gate is not on Esmeralda (network 0x26)");
+    }
+    if (gate.ggbp1TestAvailable !== true) {
+        fail("wrong-gate", "the bridge has not advertised the GGBP-1 test for this gate");
+    }
+    if (gate.activatable === true) {
+        fail("wrong-gate", "a GGBP-1 test gate must not be an activatable access gate");
+    }
+    let threshold;
+    try {
+        threshold = BigInt(String(gate.thresholdRaw));
+    } catch {
+        fail("wrong-gate", "the gate's threshold is not a valid integer");
+    }
+    if (threshold <= 0n) fail("wrong-gate", "the gate's threshold must be positive");
+    return { ...gate, threshold };
+}
+
+export function validateCapability(caps) {
+    const capability = caps && caps.ggbp1BalanceProof;
+    if (!capability || typeof capability !== "object") {
+        fail("unsupported-capability",
+            "this wallet does not advertise GGBP-1 v3. The L1 test will not fall back to an L2 shield or any other transaction.");
+    }
+    if (Number(capability.protocolVersion) !== GGBP1_VERSION) {
+        fail("unsupported-capability", `this wallet advertises GGBP-1 protocol version ${capability.protocolVersion}, not v3`);
+    }
+    if (normalizeNetwork(capability.network) !== GGBP1_NETWORK_NAME) {
+        fail("wrong-network", "the wallet's GGBP-1 capability is not for Esmeralda");
+    }
+    if (capability.maxOutputs != null && Number(capability.maxOutputs) < 1) {
+        fail("unsupported-capability", "the wallet's GGBP-1 capability allows no outputs");
+    }
+    return capability;
+}
+
+export async function validateSubject(subject, { origin } = {}) {
+    if (!subject || typeof subject !== "object") fail("bad-subject", "the wallet returned no GGBP-1 subject");
+    if (subject.protocol !== "ggbp1" || Number(subject.version) !== GGBP1_VERSION) {
+        fail("bad-subject", "the wallet returned a non-GGBP-1 v3 subject");
+    }
+    if (normalizeNetwork(subject.network) !== GGBP1_NETWORK_NAME) {
+        fail("wrong-network", "the GGBP-1 subject is not for Esmeralda");
+    }
+    const publicKey = asHex(subject.subjectPublicKey || subject.publicKey || subject.public_key || subject.key);
+    if (!/^[0-9a-f]{64}$/.test(publicKey)) {
+        fail("bad-subject", "the wallet returned no canonical 32-byte GGBP-1 subject key");
+    }
+    const genesisHash = asHex(subject.genesisHash || subject.genesis_hash);
+    if (genesisHash !== ESMERALDA_GENESIS_HASH) {
+        fail("wrong-genesis", "the wallet's GGBP-1 subject is not bound to the Esmeralda genesis");
+    }
+    const fingerprint = asHex(subject.commitmentGeneratorFingerprint || subject.commitment_generator_fingerprint);
+    if (fingerprint !== EXPECTED_COMMITMENT_GENERATOR_FINGERPRINT) {
+        fail("wrong-fingerprint", "the wallet's commitment-generator fingerprint does not match GGBP-1 v3");
+    }
+    const expectedOrigin = await deriveOriginHash(origin);
+    const providedOrigin = asHex(subject.originHash || subject.origin_hash) || expectedOrigin;
+    if (providedOrigin !== expectedOrigin) {
+        fail("wrong-origin", "the wallet's GGBP-1 subject is bound to a different page origin");
+    }
+    return { publicKey, originHash: expectedOrigin, genesisHash, fingerprint };
+}
+
+function readU64Le(bytes, start) {
+    return new DataView(bytes.buffer, bytes.byteOffset + start, 8).getBigUint64(0, true);
+}
+
+export function parseChallengeHex(challengeHex) {
+    const hex = String(challengeHex || "").toLowerCase();
+    if (!/^[0-9a-f]*$/.test(hex) || hex.length !== GGBP1_CHALLENGE_BYTES * 2) {
+        fail("bad-challenge", "the bridge returned a malformed GGBP-1 challenge (expected 223 bytes)");
+    }
+    const bytes = hexToBytes(hex);
+    const field = (start, end) => hex.slice(start * 2, end * 2);
+    return {
+        bytes,
+        magic: field(0, 5),
+        version: parseInt(field(5, 6), 16),
+        network: parseInt(field(6, 7), 16),
+        genesisHash: field(7, 39),
+        originHash: field(39, 71),
+        gateId: field(71, 87),
+        configVersion: field(87, 95),
+        configVersionValue: readU64Le(bytes, 87),
+        subjectId: field(95, 111),
+        subjectPublicKey: field(111, 143),
+        threshold: readU64Le(bytes, 143),
+        nonce: field(151, 183),
+        expiresAt: readU64Le(bytes, 183),
+        fingerprint: field(191, 223),
+    };
+}
+
+export async function validateChallenge(body, { gate, subject, origin, nowSeconds } = {}) {
+    if (!body || typeof body !== "object") fail("bad-challenge", "the bridge returned no GGBP-1 challenge");
+    if (body.testOnly !== true) fail("unsafe-challenge", "the bridge did not mark this challenge as test-only");
+    if (body.authorized !== false) fail("unsafe-challenge", "the bridge did not mark this challenge as non-authorizing");
+    if (body.session !== null) fail("unsafe-challenge", "the bridge attached a session to a test challenge");
+    if (body.gateId !== gate.gateId) fail("wrong-gate", "the challenge is for a different gate");
+    if (Number(body.network) !== GGBP1_NETWORK) fail("wrong-network", "the challenge is not for Esmeralda");
+    if (String(body.thresholdRaw) !== String(gate.thresholdRaw)) fail("wrong-gate", "the challenge threshold does not match the selected gate");
+    if (asHex(body.genesisHash) !== ESMERALDA_GENESIS_HASH) fail("wrong-genesis", "the challenge is not bound to the Esmeralda genesis");
+    const subjectId = asHex(body.subjectId);
+    const fingerprint = asHex(body.commitmentGeneratorFingerprint);
+    if (!/^[0-9a-f]{32}$/.test(subjectId)) fail("bad-challenge", "the challenge subject id is malformed");
+    if (fingerprint !== EXPECTED_COMMITMENT_GENERATOR_FINGERPRINT) {
+        fail("wrong-fingerprint", "the challenge commitment-generator fingerprint does not match GGBP-1 v3");
+    }
+    const fields = parseChallengeHex(body.challengeHex);
+    if (fields.magic !== bytesToHex(encoder.encode(GGBP1_CHALLENGE_MAGIC))) fail("bad-challenge", "the challenge magic is not GGBP-1");
+    if (fields.version !== GGBP1_VERSION) fail("bad-challenge", "the challenge is not GGBP-1 v3");
+    if (fields.network !== GGBP1_NETWORK) fail("wrong-network", "the challenge is not for Esmeralda");
+    if (fields.genesisHash !== ESMERALDA_GENESIS_HASH) fail("wrong-genesis", "the challenge genesis is not Esmeralda");
+    const expectedOrigin = await deriveOriginHash(origin);
+    if (fields.originHash !== expectedOrigin || fields.originHash !== subject.originHash) {
+        fail("wrong-origin", "the challenge origin does not match this page");
+    }
+    if (fields.gateId !== await gateIdBytes(gate.gateId)) {
+        fail("wrong-gate", "the challenge gate id does not match the selected gate");
+    }
+    if (fields.configVersion !== await gateConfigurationVersion(gate.gateId, gate.thresholdRaw, gate.network)) {
+        fail("wrong-gate", "the challenge configuration version does not match the selected gate");
+    }
+    if (fields.subjectId !== subjectId) fail("bad-subject", "the challenge subject id does not match the server response");
+    if (fields.subjectPublicKey !== subject.publicKey) fail("bad-subject", "the challenge subject key does not match the wallet subject");
+    if (fields.threshold !== gate.threshold) fail("wrong-gate", "the challenge threshold does not match the selected gate");
+    if (fields.expiresAt <= BigInt(nowSeconds)) fail("expired-challenge", "the GGBP-1 challenge has already expired");
+    if (fields.fingerprint !== fingerprint || fields.fingerprint !== subject.fingerprint) {
+        fail("wrong-fingerprint", "the challenge, server and wallet commitment-generator fingerprints disagree");
+    }
+    if (body.expiresAtUnix != null && BigInt(body.expiresAtUnix) !== fields.expiresAt) {
+        fail("bad-challenge", "the challenge expiry fields disagree");
+    }
+    return { ...fields, subjectId, fingerprint, challengeHex: body.challengeHex };
+}
+
+export function validateProofResult(result, { challengeBytes } = {}) {
+    if (!result || typeof result !== "object") {
+        fail("bad-proof", "the wallet returned no GGBP-1 response object");
+    }
+    if (result.protocol !== "ggbp1" || Number(result.version) !== GGBP1_VERSION) {
+        fail("bad-proof", "the wallet's answer is not a GGBP-1 v3 response; it was not treated as an L1 proof");
+    }
+    const encoded = typeof result.response === "string" ? result.response : "";
+    if (!encoded) fail("bad-proof", "the wallet returned no GGBP-1 response string");
+    const bytes = base64UrlToBytes(encoded);
+    if (bytes.length < 6 + 1 + GGBP1_CHALLENGE_BYTES) {
+        fail("bad-proof", "the wallet's answer is too short to be a GGBP-1 v3 response");
+    }
+    if (bytesToHex(bytes.slice(0, 6)) !== bytesToHex(encoder.encode(GGBP1_WIRE_MAGIC))) {
+        fail("bad-proof", "the wallet's answer does not start with the GGBP1R wire magic");
+    }
+    if (bytes[6] !== GGBP1_VERSION) fail("bad-proof", "the wallet's answer is not GGBP-1 wire version 3");
+    const echoed = bytes.slice(7, 7 + GGBP1_CHALLENGE_BYTES);
+    if (challengeBytes && bytesToHex(echoed) !== bytesToHex(challengeBytes)) {
+        fail("bad-proof", "the wallet's GGBP-1 response echoes a different challenge");
+    }
+    return { responseHex: bytesToHex(bytes), bytes };
+}
+
+export function validateVerdict(verdict, { gate } = {}) {
+    if (!verdict || typeof verdict !== "object") fail("bad-verdict", "the bridge returned no GGBP-1 verdict");
+    if (verdict.testOnly !== true) fail("unsafe-verdict", "the bridge did not mark the GGBP-1 verdict as test-only");
+    if (verdict.authorized !== false) fail("unsafe-verdict", "the bridge claimed GGBP-1 authorization; this flow cannot authorize");
+    if (verdict.session !== null) fail("unsafe-verdict", "the bridge attached a session to a GGBP-1 test verdict");
+    const status = String(verdict.status || "");
+    if (status !== "cryptographically_valid_chain_unverified" && status !== "verified_test_only") {
+        fail("bad-verdict", `unexpected GGBP-1 verdict status: ${status || "missing"}`);
+    }
+    if (gate && verdict.thresholdRaw != null && String(verdict.thresholdRaw) !== String(gate.thresholdRaw)) {
+        fail("bad-verdict", "the verdict threshold does not match the selected gate");
+    }
+    if (status === "cryptographically_valid_chain_unverified" && verdict.chainEvidence != null) {
+        fail("bad-verdict", "the verdict claims chain evidence while labelling it unverified");
+    }
+    const detail = [
+        "authorized=false",
+        "session=null",
+        `chain evidence=${verdict.chainEvidence == null ? "none" : String(verdict.chainEvidence)}`,
+        `outputs=${Array.isArray(verdict.outputHashes) ? verdict.outputHashes.length : "unknown"}`,
+    ].join(" · ");
+    if (status === "verified_test_only") {
+        return {
+            status,
+            kind: "warn",
+            title: "TEST PROOF VERIFIED — NOT AUTHORIZING",
+            body: "The GGBP-1 v3 proof and the configured test-only chain evidence passed. This is not an access grant: no session was issued, and no real L1 holdings were authenticated for access.",
+            detail,
+        };
+    }
+    return {
+        status,
+        kind: "warn",
+        title: "CRYPTOGRAPHY VALID — L1 CHAIN UNVERIFIED",
+        body: "The GGBP-1 v3 arithmetic and signatures verify. This bridge has no authenticated Esmeralda L1 chain view, so it did NOT check that the outputs exist or are unspent and did not authenticate any minimum holding on chain. No L1 access or session was issued.",
+        detail,
+    };
+}
+
+/**
+ * Wrap a wallet provider in a recorder that allows only the three GGBP-1 discovery/proof
+ * methods. Any spending, transaction-request or L2 ownership method throws before it can reach
+ * the wallet, so a mis-wired page cannot produce a shield prompt through this path.
+ */
+export function recordingProvider(provider, trace = []) {
+    if (!provider || typeof provider.request !== "function") {
+        fail("unsupported-provider",
+            "this wallet does not expose the GGBP-1 request interface. Open the Lab in Tari Universe Web; the page will not fall back to an L2 transaction.");
+    }
+    return {
+        trace,
+        async request(method, params) {
+            if (!GGBP1_ALLOWED_METHODS.includes(method)) {
+                fail("forbidden-wallet-method",
+                    `refusing wallet method ${method}: the GGBP-1 test may call only capability, subject and balance-proof methods`);
+            }
+            trace.push({ method, params });
+            try {
+                return await provider.request({ method, params });
+            } catch (error) {
+                throw new Ggbp1FlowError(
+                    "wallet-error",
+                    `the wallet refused ${method}: ${error && error.message ? error.message : error}`,
+                    { providerCode: error && error.code, method },
+                );
+            }
+        },
+    };
+}
+
+export async function runGgbp1ProofFlow({ provider, gate, api, origin, nowSeconds, trace = [] }) {
+    const selected = validateGateMetadata(gate);
+    const wallet = recordingProvider(provider, trace);
+    const caps = await wallet.request("tari_getCapabilities");
+    validateCapability(caps);
+    const subject = await validateSubject(await wallet.request("tari_getBalanceProofSubject"), { origin });
+    const challengeResponse = await api(`/gate/${encodeURIComponent(selected.gateId)}/ggbp1/challenge`, {
+        method: "POST",
+        body: JSON.stringify({ originHash: subject.originHash, subjectPublicKey: subject.publicKey }),
+    });
+    if (!challengeResponse || !challengeResponse.ok) {
+        fail("challenge-refused",
+            (challengeResponse && challengeResponse.body && challengeResponse.body.error) ||
+            "the bridge would not issue a GGBP-1 challenge");
+    }
+    const challenge = await validateChallenge(challengeResponse.body, {
+        gate: selected,
+        subject,
+        origin,
+        nowSeconds: nowSeconds == null ? Math.floor(Date.now() / 1000) : nowSeconds,
+    });
+    const proof = await wallet.request("tari_requestBalanceProof", {
+        protocol: "ggbp1",
+        version: GGBP1_VERSION,
+        challenge: bytesToBase64Url(challenge.bytes),
+    });
+    const validatedProof = validateProofResult(proof, { challengeBytes: challenge.bytes });
+    const verifyResponse = await api(`/gate/${encodeURIComponent(selected.gateId)}/ggbp1/verify`, {
+        method: "POST",
+        body: JSON.stringify({ responseHex: validatedProof.responseHex }),
+    });
+    if (!verifyResponse || !verifyResponse.ok) {
+        fail("verify-refused",
+            (verifyResponse && verifyResponse.body && verifyResponse.body.error) ||
+            "the bridge refused the GGBP-1 response");
+    }
+    const verdict = validateVerdict(verifyResponse.body, { gate: selected });
+    return { gate: selected, subject, challenge, verdict, trace };
+}

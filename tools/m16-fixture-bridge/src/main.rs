@@ -178,20 +178,28 @@ async fn main() -> anyhow::Result<()> {
     let divisibility: u8 = std::env::var("GG_GATE_DIVISIBILITY")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(6);
 
+    // The primary Ootle gate is the local mainnet/tTARI lab. The isolated GGBP-1 L1 host sets
+    // GG_LAB_PRIMARY_GATE=0 so its catalog contains only the L1 test gate: a native Ootle TARI
+    // credential gate labelled tXTM is what produced the original L2 shield prompt.
+    let primary_gate_enabled = std::env::var("GG_LAB_PRIMARY_GATE")
+        .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
     let mut registry = GateRegistry::new();
-    registry.register(
-        gate_id.clone(),
-        GateBinding::ootle(
-            None,
-            RESOURCE.parse()?,
-            threshold,
-            network,
-            MaxBytes::new_checked(relying.as_bytes().to_vec())
-                .ok_or_else(|| anyhow!("relying site too long"))?,
-            divisibility,
-            symbol,
-        ),
-    )?;
+    if primary_gate_enabled {
+        registry.register(
+            gate_id.clone(),
+            GateBinding::ootle(
+                None,
+                RESOURCE.parse()?,
+                threshold,
+                network,
+                MaxBytes::new_checked(relying.as_bytes().to_vec())
+                    .ok_or_else(|| anyhow!("relying site too long"))?,
+                divisibility,
+                symbol,
+            ),
+        )?;
+    }
 
     // Experimental GGBP-1 v3 L1 tXTM test gate. Opt-in, Esmeralda L1 only, never authorizing:
     // the routes it enables return labelled test verdicts with authorized=false and no session.
@@ -214,6 +222,9 @@ async fn main() -> anyhow::Result<()> {
             ),
         )?;
     }
+    if registry.ids().next().is_none() {
+        anyhow::bail!("no gate is enabled: set GG_LAB_PRIMARY_GATE=1 or GG_GGBP1_TEST=1");
+    }
 
     let origins = origins_raw.split(',').map(str::trim).filter(|s| !s.is_empty())
         .fold(OriginPolicy::new(), |p, o| p.allow(o));
@@ -227,6 +238,16 @@ async fn main() -> anyhow::Result<()> {
                 ghost_gate_ggbp1::ESMERALDA_GENESIS_HASH,
             ),
         ));
+        if let Ok(value) = std::env::var("GG_GGBP1_ORIGIN_HASH") {
+            let bytes = hex::decode(value.trim())?;
+            let hash: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                anyhow!("GG_GGBP1_ORIGIN_HASH must be exactly 32 bytes of hex")
+            })?;
+            bridge.ggbp1_expected_origin_hash = Some(hash);
+            println!("  GGBP-1 origin hash pinned to {}", hex::encode(hash));
+        } else {
+            println!("  GGBP-1 origin hash not pinned; the Lab still checks the page origin");
+        }
         println!("  experimental GGBP-1 v3 test gate {ggbp1_gate_id}: enabled (cryptography only; chain evidence not configured; never grants access)");
     }
 

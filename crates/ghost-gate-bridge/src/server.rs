@@ -154,6 +154,11 @@ pub struct Bridge<
     /// or a Telegram authorization. Its verdicts are labelled `verified_test_only` or
     /// `cryptographically_valid_chain_unverified` and always carry `authorized: false`.
     pub ggbp1_test: Option<Arc<ghost_gate_ggbp1::Ggbp1TestServer>>,
+    /// Optional origin binding for the experimental GGBP-1 test gate. When set, a challenge is
+    /// issued only for this exact `SHA-256("GGBP1/origin" || origin)` value. The generic bridge
+    /// leaves it `None`; the isolated staging harness sets it so a page on another origin cannot
+    /// obtain a challenge even if it bypasses the Lab's client-side check.
+    pub ggbp1_expected_origin_hash: Option<[u8; 32]>,
     /// The deployment-time session commitment shared between the bridge and its on-chain component.
     ///
     /// A component's `check_challenge` compares every challenge's `session_commitment` against the
@@ -278,6 +283,7 @@ impl<W: WalletChannel, R: crate::credential::ChainReader, X: crate::xtm::XtmChan
             xtm,
             xtm_chain,
             ggbp1_test: None,
+            ggbp1_expected_origin_hash: None,
             component_session: None,
             trust_policy: ghost_gate_registry::TrustPolicy::default(),
             hosted_verifier_token: None,
@@ -317,6 +323,7 @@ impl<W: WalletChannel, R: crate::credential::ChainReader, X: crate::xtm::XtmChan
             xtm,
             xtm_chain,
             ggbp1_test: None,
+            ggbp1_expected_origin_hash: None,
             component_session: None,
             trust_policy: ghost_gate_registry::TrustPolicy::default(),
             hosted_verifier_token: None,
@@ -472,6 +479,7 @@ impl<W: WalletChannel, R: crate::credential::ChainReader> Bridge<W, R, crate::xt
             xtm: crate::xtm::NoXtm,
             xtm_chain: None,
             ggbp1_test: None,
+            ggbp1_expected_origin_hash: None,
             component_session: None,
             trust_policy: ghost_gate_registry::TrustPolicy::default(),
             hosted_verifier_token: None,
@@ -515,6 +523,7 @@ impl<W: WalletChannel, X: crate::xtm::XtmChannel, XR: crate::xtm::XtmChainReader
             xtm,
             xtm_chain,
             ggbp1_test: None,
+            ggbp1_expected_origin_hash: None,
             component_session: None,
             trust_policy: ghost_gate_registry::TrustPolicy::default(),
             hosted_verifier_token: None,
@@ -557,6 +566,7 @@ impl<W: WalletChannel, R: crate::credential::ChainReader, X: crate::xtm::XtmChan
             xtm,
             xtm_chain,
             ggbp1_test: None,
+            ggbp1_expected_origin_hash: None,
             component_session: None,
             trust_policy: ghost_gate_registry::TrustPolicy::default(),
             hosted_verifier_token: None,
@@ -1325,6 +1335,7 @@ impl<W: WalletChannel, R: crate::credential::ChainReader, X: crate::xtm::XtmChan
                 | "lab/index.html"
                 | "lab/lab.css"
                 | "lab/lab.js"
+                | "lab/ggbp1-routing.js"
                 | "lab/technical-state.js"
                 | "lab/wallet-connection-state.js"
                 // The mainnet page. It reuses the Lab stylesheet and adds one accent sheet.
@@ -1531,6 +1542,14 @@ impl<W: WalletChannel, R: crate::credential::ChainReader, X: crate::xtm::XtmChan
         let Some(gate) = self.gates.get(id).cloned() else {
             return Response::error(404, "GG: no such gate");
         };
+        // Defence in depth: an L1 XTM gate must never accept the Ootle L2 credential route. This
+        // is the exact confusion that made a native Ootle TARI shield look like a 1 tXTM proof.
+        if gate.kind() == crate::gate_registry::ProofKind::MinotariXtm {
+            return Response::error(
+                409,
+                "GG: this is a Minotari XTM gate; it accepts the GGBP-1 v3 L1 route, not an Ootle L2 credential",
+            );
+        }
         let parsed: crate::credential::CredentialProofRequest =
             match serde_json::from_str(&request.body) {
                 Ok(v) => v,
@@ -1782,6 +1801,14 @@ impl<W: WalletChannel, R: crate::credential::ChainReader, X: crate::xtm::XtmChan
             Ok(hash) => hash,
             Err(message) => return Response::error(400, message),
         };
+        if let Some(expected) = self.ggbp1_expected_origin_hash {
+            if origin_hash != expected {
+                return Response::error(
+                    400,
+                    "GG: GGBP-1 origin hash does not match this bridge's configured origin",
+                );
+            }
+        }
         let subject_public_key = match decode_public_key(&body.subject_public_key) {
             Ok(key) => key,
             Err(message) => return Response::error(400, message),
@@ -2813,6 +2840,146 @@ mod tests {
         )
     }
 
+    /// The exact L2/L1 confusion that produced the staging shield prompt: an XTM gate must never
+    /// accept the Ootle credential route, even when a chain reader is configured. The L2 artifact
+    /// used here is the finalized Esmeralda shield `f88f3bb5…`: a native tTARI StealthTransfer,
+    /// not an L1 Minotari XTM proof.
+    #[tokio::test]
+    async fn an_l2_ttari_stealth_output_can_never_satisfy_an_l1_xtm_gate() {
+        let mut gates = GateRegistry::new();
+        gates
+            .register(
+                "xtm1",
+                GateBinding::minotari_xtm(
+                    1_000_000,
+                    ghost_gate_ggbp1::ESMERALDA_NETWORK,
+                    MaxBytes::new_checked(b"vip.example".to_vec()).unwrap(),
+                    "tXTM".into(),
+                ),
+            )
+            .unwrap();
+        let mut b = Bridge::with_chain_reader(
+            gates,
+            FakeWallet::new(),
+            OriginPolicy::new().allow("https://vip.example"),
+            FakeChain::with("unused".into(), 0, [0u8; 32]),
+        );
+        let l2_shield = serde_json::json!({
+            "gate_id": "xtm1",
+            "challenge_nonce": "00".repeat(32),
+            "session_commitment": "11".repeat(32),
+            "substate_id": format!(
+                "utxo_0101010101010101010101010101010101010101010101010101010101010101_f88f3bb53f070d7e6bd1928b079d615c8f266532ccb03849b18efa08be91af11"
+            ),
+            "public_key": "22".repeat(32),
+            "public_nonce": "33".repeat(32),
+            "signature": "44".repeat(32),
+        });
+        let refused = b.handle(&post("/gate/xtm1/credential", l2_shield)).await;
+        assert_eq!(refused.status, 409, "{}", refused.body);
+        assert!(refused.body.contains("GGBP-1 v3 L1 route"), "{}", refused.body);
+    }
+
+    /// A GGBP-1 challenge and verify route is only for the native Minotari XTM gate. An Ootle L2
+    /// gate — even the old `ggbp1lab` trap with the display symbol `tXTM` — must be refused before
+    /// any challenge or proof work.
+    #[tokio::test]
+    async fn an_ootle_l2_ttari_gate_cannot_enter_the_ggbp1_route() {
+        let mut gates = GateRegistry::new();
+        gates
+            .register(
+                "ggbp1lab",
+                GateBinding::ootle(
+                    None,
+                    ResourceAddress::new(ObjectKey::from_array([0x01; 32])),
+                    1_000_000,
+                    ESMERALDA_NETWORK,
+                    MaxBytes::new_checked(b"vip.example".to_vec()).unwrap(),
+                    6,
+                    "tXTM".into(),
+                ),
+            )
+            .unwrap();
+        let mut b = Bridge::with_chain_reader(
+            gates,
+            FakeWallet::new(),
+            OriginPolicy::new().allow("https://vip.example"),
+            FakeChain::with("unused".into(), 0, [0u8; 32]),
+        );
+        b.ggbp1_test = Some(std::sync::Arc::new(
+            ghost_gate_ggbp1::Ggbp1TestServer::new_without_chain(
+                ESMERALDA_NETWORK,
+                ghost_gate_ggbp1::ESMERALDA_GENESIS_HASH,
+            ),
+        ));
+        let challenge = b
+            .handle(&post(
+                "/gate/ggbp1lab/ggbp1/challenge",
+                serde_json::json!({
+                    "originHash": "55".repeat(32),
+                    "subjectPublicKey": "bce83f8ba5dd2fa572864c24ba1810f9522bc6004afe95877ac73241cafdab42",
+                }),
+            ))
+            .await;
+        assert_eq!(challenge.status, 409, "{}", challenge.body);
+        assert!(challenge.body.contains("Minotari XTM gate"), "{}", challenge.body);
+
+        let verify = b
+            .handle(&post(
+                "/gate/ggbp1lab/ggbp1/verify",
+                serde_json::json!({
+                    "responseHex": "f88f3bb53f070d7e6bd1928b079d615c8f266532ccb03849b18efa08be91af11",
+                }),
+            ))
+            .await;
+        assert_eq!(verify.status, 409, "{}", verify.body);
+        assert!(verify.body.contains("Minotari XTM gate"), "{}", verify.body);
+    }
+
+    /// The finalized L2 shield transaction id is not a GGBP-1R response. Even on the correct L1
+    /// gate, a 32-byte L2 transaction hash must be refused by the response parser rather than being
+    /// interpreted as evidence of an L1 XTM balance.
+    #[tokio::test]
+    async fn an_l2_shield_transaction_hash_cannot_answer_a_ggbp1_l1_gate() {
+        let mut gates = GateRegistry::new();
+        gates
+            .register(
+                "xtm1",
+                GateBinding::minotari_xtm(
+                    1_000_000,
+                    ESMERALDA_NETWORK,
+                    MaxBytes::new_checked(b"vip.example".to_vec()).unwrap(),
+                    "tXTM".into(),
+                ),
+            )
+            .unwrap();
+        let mut b = Bridge::new(
+            gates,
+            FakeWallet::new(),
+            OriginPolicy::new().allow("https://vip.example"),
+        );
+        b.ggbp1_test = Some(std::sync::Arc::new(
+            ghost_gate_ggbp1::Ggbp1TestServer::new_without_chain(
+                ESMERALDA_NETWORK,
+                ghost_gate_ggbp1::ESMERALDA_GENESIS_HASH,
+            ),
+        ));
+        let refused = b
+            .handle(&post(
+                "/gate/xtm1/ggbp1/verify",
+                serde_json::json!({
+                    "responseHex": "f88f3bb53f070d7e6bd1928b079d615c8f266532ccb03849b18efa08be91af11",
+                }),
+            ))
+            .await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert!(
+            refused.body.contains("canonical GGBP-1 response"),
+            "{}",
+            refused.body
+        );
+    }
+
     fn bridge(wallet: FakeWallet) -> Bridge<FakeWallet> {
         let mut gates = GateRegistry::new();
         gates.register("g1", binding()).unwrap();
@@ -2851,8 +3018,21 @@ mod tests {
                 ghost_gate_ggbp1::ESMERALDA_GENESIS_HASH,
             ),
         ));
+        bridge.ggbp1_expected_origin_hash = Some([4u8; 32]);
 
         let subject = RistrettoPublicKey::from_secret_key(&RistrettoSecretKey::from(5u64));
+        let wrong_origin = bridge
+            .handle(&post(
+                "/gate/xtm1/ggbp1/challenge",
+                serde_json::json!({
+                    "originHash": hex::encode([5u8; 32]),
+                    "subjectPublicKey": hex::encode(subject.as_bytes()),
+                }),
+            ))
+            .await;
+        assert_eq!(wrong_origin.status, 400);
+        assert!(wrong_origin.body.contains("configured origin"), "{}", wrong_origin.body);
+
         let challenge = bridge
             .handle(&post(
                 "/gate/xtm1/ggbp1/challenge",

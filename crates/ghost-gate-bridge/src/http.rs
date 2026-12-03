@@ -171,6 +171,7 @@ impl<'a> Route<'a> {
             ("GET", ["lab"]) => Route::Asset("lab/index.html"),
             ("GET", ["lab", "lab.css"]) => Route::Asset("lab/lab.css"),
             ("GET", ["lab", "lab.js"]) => Route::Asset("lab/lab.js"),
+            ("GET", ["lab", "ggbp1-routing.js"]) => Route::Asset("lab/ggbp1-routing.js"),
             ("GET", ["lab", "gate-list.js"]) => Route::Asset("lab/gate-list.js"),
             ("GET", ["lab", "technical-state.js"]) => Route::Asset("lab/technical-state.js"),
             ("GET", ["lab", "wallet-connection-state.js"]) => Route::Asset("lab/wallet-connection-state.js"),
@@ -404,6 +405,10 @@ mod tests {
         assert_eq!(Route::resolve("GET", "/"), Route::Asset("index.html"));
         assert_eq!(Route::resolve("GET", "/js/ghost/provider.js"), Route::Asset("js/ghost/provider.js"));
         assert_eq!(Route::resolve("GET", "/vendor/tari-connector.js"), Route::Asset("vendor/tari-connector.js"));
+        assert_eq!(
+            Route::resolve("GET", "/lab/ggbp1-routing.js"),
+            Route::Asset("lab/ggbp1-routing.js")
+        );
         // The fixed-name list must stay closed: no subdirectory walk, no query suffix.
         assert_eq!(Route::resolve("GET", "/js/ghost/../secret.js"), Route::NotFound);
         assert_eq!(Route::resolve("GET", "/vendor/../Cargo.toml"), Route::NotFound);
