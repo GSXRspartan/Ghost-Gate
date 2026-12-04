@@ -10,11 +10,13 @@ description = "Native Minotari L1 XTM threshold proving: the wallet daemon servi
 [features]
 # A synthetic-only cryptographic feasibility spike. It is off by default and has no wallet, chain,
 # HTTP, bridge, Telegram, or authorization integration.
-experimental-ggbp1 = []
+experimental-ggbp1 = ["dep:ghost-gate-ggbp1"]
 
 [dependencies]
 ghost-gate-core = { path = "../ghost-gate-core" }
 ghost-gate-bridge = { path = "../ghost-gate-bridge" }
+# Canonical GGBP-1 chain-view trait and types; enabled with the experimental-ggbp1 feature.
+ghost-gate-ggbp1 = { path = "../ghost-gate-ggbp1", optional = true }
 
 # The Minotari 6.0.1-pre.2 stack, the same versions the Ootle v0.42.0 cohort pins, so both
 # proof paths agree on the crypto and the wire formats.

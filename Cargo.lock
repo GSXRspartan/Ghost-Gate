@@ -2998,6 +2998,7 @@ dependencies = [
  "env_logger",
  "ghost-gate-bridge",
  "ghost-gate-core",
+ "ghost-gate-ggbp1",
  "hex",
  "hmac",
  "log",

@@ -232,12 +232,35 @@ async fn main() -> anyhow::Result<()> {
     let mut bridge = Bridge::with_chain_reader(registry, NoWallet, origins, chain);
 
     if ggbp1_enabled {
-        bridge.ggbp1_test = Some(std::sync::Arc::new(
+        // Optionally wire the remote Esmeralda gRPC adapter. When GG_GGBP1_CHAIN_ENDPOINT is set
+        // the server uses the diagnostic (UntrustedBaseNodeRpc) chain-evidence path; it can reach
+        // CHAIN_STATE_REPORTED_UNTRUSTED but never CHAIN_STATE_VERIFIED.  When the env var is
+        // absent the server verifies cryptography only (CRYPTOGRAPHY_VALID_CHAIN_UNVERIFIED).
+        // Neither path is authorizing: authorized=false and session=null in every verdict.
+        let chain_server = if let Ok(endpoint) = std::env::var("GG_GGBP1_CHAIN_ENDPOINT") {
+            use ghost_gate_minotari::ggbp1_chain_view::RemoteBaseNodeGgbp1ChainView;
+            let view = RemoteBaseNodeGgbp1ChainView::connect(
+                &endpoint,
+                None,
+                ghost_gate_ggbp1::ESMERALDA_NETWORK,
+                ghost_gate_ggbp1::ESMERALDA_GENESIS_HASH,
+            )
+            .await
+            .map_err(|e| anyhow!("GGBP-1 chain endpoint connect failed: {e}"))?;
+            println!("  GGBP-1 chain view: {endpoint} (UntrustedBaseNodeRpc; diagnostic; best state: CHAIN_STATE_REPORTED_UNTRUSTED)");
+            ghost_gate_ggbp1::Ggbp1TestServer::new_diagnostic(
+                ghost_gate_ggbp1::ESMERALDA_NETWORK,
+                ghost_gate_ggbp1::ESMERALDA_GENESIS_HASH,
+                std::sync::Arc::new(view),
+            )
+        } else {
+            println!("  GGBP-1 chain view: not configured; cryptography only (CRYPTOGRAPHY_VALID_CHAIN_UNVERIFIED)");
             ghost_gate_ggbp1::Ggbp1TestServer::new_without_chain(
                 ghost_gate_ggbp1::ESMERALDA_NETWORK,
                 ghost_gate_ggbp1::ESMERALDA_GENESIS_HASH,
-            ),
-        ));
+            )
+        };
+        bridge.ggbp1_test = Some(std::sync::Arc::new(chain_server));
         if let Ok(value) = std::env::var("GG_GGBP1_ORIGIN_HASH") {
             let bytes = hex::decode(value.trim())?;
             let hash: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
@@ -248,7 +271,7 @@ async fn main() -> anyhow::Result<()> {
         } else {
             println!("  GGBP-1 origin hash not pinned; the Lab still checks the page origin");
         }
-        println!("  experimental GGBP-1 v3 test gate {ggbp1_gate_id}: enabled (cryptography only; chain evidence not configured; never grants access)");
+        println!("  experimental GGBP-1 v3 test gate {ggbp1_gate_id}: enabled (non-authorizing; authorized=false session=null)");
     }
 
     // The bot admission path is wired only when the operator explicitly configured a bot key
