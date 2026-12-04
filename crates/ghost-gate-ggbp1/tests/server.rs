@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use ghost_gate_ggbp1::{
-    ESMERALDA_GENESIS_HASH, ESMERALDA_NETWORK, Ggbp1ChainPolicy, Ggbp1ChainSnapshot,
+    CHALLENGE_BYTES, ESMERALDA_GENESIS_HASH, ESMERALDA_NETWORK, Ggbp1ChainPolicy, Ggbp1ChainSnapshot,
     Ggbp1ChainView, Ggbp1ChainViewError, Ggbp1ChallengeRequest, Ggbp1EvidenceSource,
     Ggbp1ObservedOutput, Ggbp1ServerError, Ggbp1TestServer, Ggbp1TestVerdictStatus,
     Ggbp1WireProof, SyntheticOutputWitness, SyntheticSubjectWitness, SyntheticStandardOutput,
@@ -127,6 +127,25 @@ async fn a_valid_proof_is_verified_test_only_and_never_authorized() {
     assert_eq!(verdict.output_hashes, vec![[1u8; 32], [2u8; 32]]);
     assert_eq!(verdict.chain_evidence, Some(Ggbp1EvidenceSource::SyntheticFixture));
     assert_eq!(verdict.verified_tip_height, Some(104));
+}
+
+/// The browser checks the wallet's echo against the exact bytes this server issued. The response
+/// embeds the issued challenge minus its own `GGBP1` ‖ version header, directly after
+/// `GGBP1R` ‖ version; anything else would make every genuine wallet response look foreign.
+#[tokio::test]
+async fn a_wire_response_echoes_the_issued_challenge_body_after_the_wire_header() {
+    let server = server(Ggbp1ChainPolicy::synthetic_test_fixture(), None);
+    let mut rng = rand::rng();
+    let issued = server.issue_challenge(request(), NOW, &mut rng).await.unwrap();
+    assert_eq!(issued.bytes.len(), CHALLENGE_BYTES);
+    assert_eq!(&issued.bytes[..6], b"GGBP1\x03");
+    let response = proof_response(issued.challenge.clone());
+    assert_eq!(&response[..7], b"GGBP1R\x03");
+    assert_eq!(&response[7..7 + CHALLENGE_BYTES - 6], &issued.bytes[6..]);
+    assert_ne!(&response[7..7 + CHALLENGE_BYTES], &issued.bytes[..]);
+    let verdict = server.submit_response(&response, NOW + 1).await.unwrap();
+    assert_eq!(verdict.status, Ggbp1TestVerdictStatus::CryptographicallyValidChainUnverified);
+    assert!(!verdict.authorized);
 }
 
 #[tokio::test]

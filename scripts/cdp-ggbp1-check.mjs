@@ -170,11 +170,14 @@ const MOCK = `
         if (scenario === "l2-proof") {
           return Promise.resolve({ transactionId: "f88f3bb53f070d7e6bd1928b079d615c8f266532ccb03849b18efa08be91af11" });
         }
+        // Canonical GGBP1R v3 framing: GGBP1R ‖ 0x03 ‖ the 217 challenge-field bytes (the
+        // challenge without its own GGBP1 ‖ 0x03 header) ‖ output count ‖ structural filler.
         const challenge = fromB64url(params && params.challenge);
-        const response = new Uint8Array(6 + 1 + challenge.length + 1);
+        const response = new Uint8Array(7 + (challenge.length - 6) + 1 + 32);
         response.set(new TextEncoder().encode("GGBP1R"), 0);
         response[6] = 3;
-        response.set(challenge, 7);
+        response.set(challenge.subarray(6), 7);
+        response[7 + challenge.length - 6] = 1;
         return Promise.resolve({ protocol: "ggbp1", version: 3, response: b64url(response) });
       }
       if (forbidden.includes(method)) {
@@ -382,10 +385,12 @@ async function main() {
       && String(after.challenge.challengeHex).slice(78, 142) === ORIGIN_HASH,
     after.challenge ? `network=${after.challenge.network}` : "no challenge");
   const verifyPost = after.verifyPost ? JSON.parse(after.verifyPost) : null;
-  const expectedEcho = after.challenge ? String(after.challenge.challengeHex).slice(14) : "";
+  // The response carries the challenge minus its 6-byte GGBP1 ‖ version header at offset 7.
+  const expectedEcho = after.challenge ? String(after.challenge.challengeHex).toLowerCase().slice(12) : "";
   check("wallet response is submitted with the GGBP1R wire magic and the exact challenge echo",
     !!verifyPost && String(verifyPost.responseHex).startsWith(WIRE_MAGIC_HEX + "03")
-      && String(verifyPost.responseHex).includes(expectedEcho),
+      && expectedEcho.length === 434
+      && String(verifyPost.responseHex).slice(14, 14 + 434) === expectedEcho,
     verifyPost ? String(verifyPost.responseHex).slice(0, 16) : "no verify body");
 
   console.log("\n== B. connection rejection is safe ==");

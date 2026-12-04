@@ -5,6 +5,7 @@
 //! authority/subject binding, wire framing, and the five review vectors.
 
 use ghost_gate_ggbp1::{
+    CHALLENGE_BYTES, decode_challenge, encode_challenge,
     ESMERALDA_GENESIS_HASH, ESMERALDA_NETWORK, GGBP1_EXPERIMENTAL_VERSION, Ggbp1Error,
     Ggbp1WireProof, SyntheticOutputWitness, SyntheticSubjectWitness, expected_commitment_generator_fingerprint,
     gate_configuration_version, gate_id_bytes, prove_synthetic, verify_synthetic, Ggbp1Challenge,
@@ -18,6 +19,7 @@ use tari_crypto::{
     },
 };
 use tari_script::TariScript;
+use tari_utilities::ByteArray;
 
 fn subject() -> SyntheticSubjectWitness {
     SyntheticSubjectWitness::new(RistrettoSecretKey::from(31u64))
@@ -216,6 +218,50 @@ fn wire_round_trip_is_canonical_and_truncation_is_refused() {
         Ggbp1WireProof::from_bytes(&encoded[..encoded.len() - 1]),
         Err(Ggbp1Error::MalformedWire)
     ));
+}
+
+/// The Ghost Gate Lab's golden vector, also read by `cloudflare/test/ggbp1-routing.test.js`.
+///
+/// It is synthetic (subject secret 31, one synthetic output) and bound to the Lab's real public
+/// origin, gate `ggbp1xtm`, threshold 1 XTM and Esmeralda. The browser compares the wallet's echo
+/// with the issued challenge before it calls `/verify`; this pins what that echo looks like.
+#[test]
+fn the_lab_golden_vector_is_canonical_and_embeds_the_challenge_body_after_the_wire_header() {
+    let vector = include_str!("vectors/ghost_gate_lab_synthetic.txt");
+    let field = |name: &str| {
+        vector
+            .lines()
+            .find_map(|line| line.strip_prefix(name).and_then(|rest| rest.strip_prefix('=')))
+            .unwrap_or_else(|| panic!("vector field {name}"))
+            .trim()
+            .to_string()
+    };
+    let issued = hex::decode(field("challenge")).unwrap();
+    let response = hex::decode(field("response")).unwrap();
+    let challenge = decode_challenge(&issued).unwrap();
+    assert_eq!(encode_challenge(&challenge).unwrap().as_slice(), issued.as_slice());
+
+    let wire = Ggbp1WireProof::from_bytes(&response).unwrap();
+    assert_eq!(wire.challenge, challenge);
+    verify_synthetic(&wire.challenge, &wire.proof).unwrap();
+    assert_eq!(hex::encode(challenge.subject_authentication_public_key.as_bytes()), field("subject"));
+    assert_eq!(hex::encode(challenge.origin_hash), "eb378962e5c725177257ca7eeebaa2416c7d9cb999457a825f8e57898cae7932");
+    assert_eq!(challenge.gate_id, gate_id_bytes("ggbp1xtm"));
+    assert_eq!(
+        challenge.gate_configuration_version,
+        gate_configuration_version("ggbp1xtm", 1_000_000, ESMERALDA_NETWORK)
+    );
+    assert_eq!(challenge.network, ESMERALDA_NETWORK);
+    assert_eq!(challenge.threshold_micro_xtm, 1_000_000);
+
+    // `GGBP1R` ‖ version replaces the challenge's own `GGBP1` ‖ version header; the 217 challenge
+    // field bytes follow, then the output count. A 223-byte window at offset 7 is NOT the challenge.
+    let body = CHALLENGE_BYTES - 6;
+    assert_eq!(&issued[..6], b"GGBP1\x03");
+    assert_eq!(&response[..7], b"GGBP1R\x03");
+    assert_eq!(&response[7..7 + body], &issued[6..]);
+    assert_eq!(usize::from(response[7 + body]), wire.proof.outputs.len());
+    assert_ne!(&response[7..7 + CHALLENGE_BYTES], issued.as_slice());
 }
 
 #[test]

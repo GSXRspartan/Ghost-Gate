@@ -24,6 +24,34 @@ export const GGBP1_VERSION = 3;
 export const GGBP1_CHALLENGE_BYTES = 223;
 export const GGBP1_WIRE_MAGIC = "GGBP1R";
 export const GGBP1_CHALLENGE_MAGIC = "GGBP1";
+/** `GGBP1` ‖ version: the header of the 223-byte challenge the wallet receives. */
+export const GGBP1_CHALLENGE_HEADER_BYTES = 6;
+/** `GGBP1R` ‖ version: the header of the wallet's response. */
+export const GGBP1_WIRE_HEADER_BYTES = 7;
+/**
+ * The challenge fields (network … commitment-generator fingerprint) a GGBP1R v3 response embeds.
+ * The response does NOT repeat the challenge's own `GGBP1` ‖ version header: the `GGBP1R` ‖
+ * version wire header replaces it, so the response carries 217 challenge bytes at offset 7,
+ * followed by the output count. This is the upstream `Ggbp1WireProof::to_bytes` grammar.
+ */
+export const GGBP1_CHALLENGE_BODY_BYTES = GGBP1_CHALLENGE_BYTES - GGBP1_CHALLENGE_HEADER_BYTES;
+
+/** Field boundaries of the 223-byte challenge, used only to name where an echo differs. */
+const GGBP1_CHALLENGE_FIELDS = Object.freeze([
+    ["magic", 0, 5],
+    ["version", 5, 6],
+    ["network", 6, 7],
+    ["genesis", 7, 39],
+    ["origin", 39, 71],
+    ["gate id", 71, 87],
+    ["gate configuration version", 87, 95],
+    ["subject id", 95, 111],
+    ["subject key", 111, 143],
+    ["threshold", 143, 151],
+    ["nonce", 151, 183],
+    ["expiry", 183, 191],
+    ["commitment-generator fingerprint", 191, 223],
+]);
 
 export const ESMERALDA_GENESIS_HASH =
     "3c3681ad318eb54ca3f3e8aed79d3d207d94a5291aec84ba1a0b628633db3621";
@@ -316,7 +344,45 @@ export async function validateChallenge(body, { gate, subject, origin, nowSecond
     return { ...fields, subjectId, fingerprint, challengeHex: body.challengeHex };
 }
 
+/** Index of the first differing byte, or -1 when both arrays are byte-for-byte equal. */
+function firstDifference(a, b) {
+    const n = Math.min(a.length, b.length);
+    for (let i = 0; i < n; i++) if (a[i] !== b[i]) return i;
+    return a.length === b.length ? -1 : n;
+}
+
+function challengeFieldAt(offset) {
+    const field = GGBP1_CHALLENGE_FIELDS.find(([, start, end]) => offset >= start && offset < end);
+    return field ? field[0] : "length";
+}
+
+/**
+ * Rebuilds the canonical 223-byte challenge a GGBP1R v3 response carries: `GGBP1` ‖ version ‖
+ * the 217 challenge-field bytes at response offset 7. The caller must already have checked the
+ * `GGBP1R` magic and wire version 3, so the rebuilt header is exactly the one the challenge had.
+ * This mirrors the Rust verifier, which decodes those fields and compares them to the issued
+ * challenge; it never lets the wallet choose a challenge.
+ */
+export function echoedChallengeBytes(responseBytes) {
+    const body = responseBytes.subarray(
+        GGBP1_WIRE_HEADER_BYTES,
+        GGBP1_WIRE_HEADER_BYTES + GGBP1_CHALLENGE_BODY_BYTES,
+    );
+    if (body.length !== GGBP1_CHALLENGE_BODY_BYTES) {
+        fail("bad-proof", "the wallet's answer is too short to carry a GGBP-1 v3 challenge echo");
+    }
+    const out = new Uint8Array(GGBP1_CHALLENGE_BYTES);
+    out.set(encoder.encode(GGBP1_CHALLENGE_MAGIC), 0);
+    out[GGBP1_CHALLENGE_MAGIC.length] = GGBP1_VERSION;
+    out.set(body, GGBP1_CHALLENGE_HEADER_BYTES);
+    return out;
+}
+
 export function validateProofResult(result, { challengeBytes } = {}) {
+    // The echo check is mandatory: without the issued challenge there is nothing to compare to.
+    if (!(challengeBytes instanceof Uint8Array) || challengeBytes.length !== GGBP1_CHALLENGE_BYTES) {
+        fail("bad-challenge", "no issued 223-byte GGBP-1 challenge is available to check the wallet's response against");
+    }
     if (!result || typeof result !== "object") {
         fail("bad-proof", "the wallet returned no GGBP-1 response object");
     }
@@ -326,16 +392,25 @@ export function validateProofResult(result, { challengeBytes } = {}) {
     const encoded = typeof result.response === "string" ? result.response : "";
     if (!encoded) fail("bad-proof", "the wallet returned no GGBP-1 response string");
     const bytes = base64UrlToBytes(encoded);
-    if (bytes.length < 6 + 1 + GGBP1_CHALLENGE_BYTES) {
+    // Header, challenge fields, and at least the output-count byte.
+    if (bytes.length < GGBP1_WIRE_HEADER_BYTES + GGBP1_CHALLENGE_BODY_BYTES + 1) {
         fail("bad-proof", "the wallet's answer is too short to be a GGBP-1 v3 response");
     }
-    if (bytesToHex(bytes.slice(0, 6)) !== bytesToHex(encoder.encode(GGBP1_WIRE_MAGIC))) {
+    if (firstDifference(bytes.subarray(0, 6), encoder.encode(GGBP1_WIRE_MAGIC)) !== -1) {
         fail("bad-proof", "the wallet's answer does not start with the GGBP1R wire magic");
     }
     if (bytes[6] !== GGBP1_VERSION) fail("bad-proof", "the wallet's answer is not GGBP-1 wire version 3");
-    const echoed = bytes.slice(7, 7 + GGBP1_CHALLENGE_BYTES);
-    if (challengeBytes && bytesToHex(echoed) !== bytesToHex(challengeBytes)) {
-        fail("bad-proof", "the wallet's GGBP-1 response echoes a different challenge");
+    const echoed = echoedChallengeBytes(bytes);
+    const mismatch = firstDifference(echoed, challengeBytes);
+    if (mismatch !== -1) {
+        const field = challengeFieldAt(mismatch);
+        // Only lengths, an offset and a field name: never challenge or proof bytes.
+        fail("bad-proof", `the wallet's GGBP-1 response echoes a different challenge (first difference: ${field})`, {
+            echoedChallengeBytes: echoed.length,
+            issuedChallengeBytes: challengeBytes.length,
+            firstMismatchOffset: mismatch,
+            field,
+        });
     }
     return { responseHex: bytesToHex(bytes), bytes };
 }
