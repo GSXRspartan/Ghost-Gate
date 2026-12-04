@@ -420,8 +420,11 @@ fn ggbp1_server_error(error: Ggbp1ServerError) -> Response {
         | Ggbp1ServerError::ChallengeExpired
         | Ggbp1ServerError::ChallengeInProgress
         | Ggbp1ServerError::ChallengeRedeemed
-        | Ggbp1ServerError::OutputAlreadyRegistered
+        | Ggbp1ServerError::GateMismatch
+        | Ggbp1ServerError::OutputClaimedByAnotherSubject
         | Ggbp1ServerError::Chain(_) => 409,
+        Ggbp1ServerError::ClaimCapacity => 429,
+        Ggbp1ServerError::DuplicateCommitment => 400,
         Ggbp1ServerError::ZeroThreshold
         | Ggbp1ServerError::InvalidSubjectKey
         | Ggbp1ServerError::InvalidChallengeTtl
@@ -1867,7 +1870,7 @@ impl<W: WalletChannel, R: crate::credential::ChainReader, X: crate::xtm::XtmChan
     ///
     /// The success body is intentionally named and shaped so no client can mistake it for
     /// authorization: `authorized` is always false, `session` is always null, and `status` is
-    /// either `verified_test_only` or `cryptographically_valid_chain_unverified`.
+    /// one chain-evidence state such as `CRYPTOGRAPHY_VALID_CHAIN_UNVERIFIED` or `CHAIN_STATE_VERIFIED`.
     async fn ggbp1_verify(&mut self, id: &str, request: &Request) -> Response {
         let Some(server) = self.ggbp1_test.clone() else {
             return Response::error(
@@ -1901,8 +1904,17 @@ impl<W: WalletChannel, R: crate::credential::ChainReader, X: crate::xtm::XtmChan
             Ok(response) => response,
             Err(_) => return Response::error(400, "GG: GGBP-1 response must be hex"),
         };
+        let gate_binding = ghost_gate_ggbp1::Ggbp1GateBinding {
+            gate_id: ghost_gate_ggbp1::gate_id_bytes(id),
+            gate_configuration_version: ghost_gate_ggbp1::gate_configuration_version(
+                id,
+                meta.threshold,
+                meta.network,
+            ),
+            threshold_micro_xtm: meta.threshold,
+        };
         let verdict = match server
-            .submit_response(&response, crate::session::now_unix())
+            .submit_response(&response, &gate_binding, crate::session::now_unix())
             .await
         {
             Ok(verdict) => verdict,
@@ -1914,13 +1926,19 @@ impl<W: WalletChannel, R: crate::credential::ChainReader, X: crate::xtm::XtmChan
                 "testOnly": true,
                 "authorized": false,
                 "session": serde_json::Value::Null,
-                "status": verdict.status.as_str(),
-                "outputHashes": verdict.output_hashes.iter().map(hex::encode).collect::<Vec<_>>(),
+                "status": verdict.evidence_state.as_str(),
+                "evidenceState": verdict.evidence_state.as_str(),
+                "cryptographyValid": verdict.cryptography_valid,
+                "outputCount": verdict.output_hashes.len(),
                 "thresholdRaw": verdict.threshold_micro_xtm.to_string(),
-                "chainEvidence": verdict.chain_evidence.map(|source| source.as_str()),
-                "verifiedTipHash": verdict.verified_tip_hash.map(hex::encode),
-                "verifiedTipHeight": verdict.verified_tip_height,
-                "verifiedAtUnix": verdict.verified_at_unix_seconds,
+                "chainEvidence": verdict.chain_source.map(|source| source.as_str()),
+                "chainTrust": verdict.chain_source.map(|source| source.trust_level()),
+                "minimumConfirmations": verdict.minimum_confirmations,
+                "chainTipHeight": verdict.chain.as_ref().map(|chain| chain.snapshot.tip_height),
+                "chainTipHash": verdict.chain.as_ref().map(|chain| hex::encode(chain.snapshot.tip_hash)),
+                "chainRefusal": verdict.chain_refusal.as_ref().map(|error| error.public_reason()),
+                "bindingDigest": hex::encode(verdict.binding_digest),
+                "checkedAtUnix": verdict.checked_at_unix_seconds,
                 "note": "Experimental GGBP-1 v3 test only. No Ghost Gate session, access grant, or Telegram authorization was issued.",
             }),
         )

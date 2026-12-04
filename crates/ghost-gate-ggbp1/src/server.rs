@@ -8,12 +8,15 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use rand::{Rng, RngExt};
+use sha2::{Digest, Sha256};
 use tari_crypto::ristretto::RistrettoPublicKey;
+use tari_utilities::ByteArray;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
 use crate::chain::{
-    Ggbp1ChainChecker, Ggbp1ChainError, Ggbp1ChainPolicy, Ggbp1ChainView, Ggbp1EvidenceSource,
+    Ggbp1ChainChecker, Ggbp1ChainError, Ggbp1ChainEvidence, Ggbp1ChainEvidenceState, Ggbp1ChainPolicy,
+    Ggbp1ChainView, Ggbp1EvidenceSource, check_distinct_commitments,
 };
 use crate::challenge::{CHALLENGE_BYTES, ChallengeError, encode_challenge};
 use crate::v3::{
@@ -23,6 +26,11 @@ use crate::v3::{
 
 const MAX_CHALLENGES: usize = 64;
 const MAX_CONCURRENT_VERIFICATIONS: usize = 2;
+/// The most output claims kept at once. A full table refuses new claims rather than evicting
+/// live ones, so flooding it can only deny service, never free another subject's output.
+const MAX_OUTPUT_CLAIMS: usize = 4096;
+/// How long a proved output stays bound to the subject that proved it.
+pub const GGBP1_OUTPUT_CLAIM_TTL_SECONDS: u64 = 24 * 60 * 60;
 const MAX_RESPONSE_BYTES: usize = 6 + 1 + CHALLENGE_BYTES + 1
     + crate::v3::GGBP1_MAX_OUTPUTS
         * (32 + 32 + crate::v3::GGBP1_STANDARD_SCRIPT_BYTES + 32 + 64)
@@ -43,6 +51,16 @@ pub struct Ggbp1ChallengeRequest {
     pub requested_ttl_seconds: u64,
 }
 
+/// The gate a response is being submitted to, as the caller's route resolves it now. A response
+/// whose challenge was issued for another gate, configuration, or threshold is refused before
+/// verification and leaves that challenge untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ggbp1GateBinding {
+    pub gate_id: [u8; 16],
+    pub gate_configuration_version: u64,
+    pub threshold_micro_xtm: u64,
+}
+
 /// A server-issued challenge and its exact wallet-facing encoding.
 #[derive(Clone, Debug)]
 pub struct Ggbp1ChallengeView {
@@ -50,36 +68,33 @@ pub struct Ggbp1ChallengeView {
     pub bytes: [u8; CHALLENGE_BYTES],
 }
 
-/// The only two success labels this server can produce. Neither is an authorization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ggbp1TestVerdictStatus {
-    /// Cryptography, signatures, and chain evidence all passed, under a trusted evidence source.
-    VerifiedTestOnly,
-    /// Cryptography and signatures passed, but the chain layer was absent or diagnostic.
-    CryptographicallyValidChainUnverified,
-}
-
-impl Ggbp1TestVerdictStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::VerifiedTestOnly => "verified_test_only",
-            Self::CryptographicallyValidChainUnverified => "cryptographically_valid_chain_unverified",
-        }
-    }
-}
-
-/// An audit-only result. `authorized` is always false and there is deliberately no session field.
+/// An audit-only classification of one proof. `authorized` is always false, and there is
+/// deliberately no session field: no evidence state, `ChainStateVerified` included, is a grant.
 #[derive(Clone, Debug)]
 pub struct Ggbp1TestVerdict {
-    pub status: Ggbp1TestVerdictStatus,
+    /// What the chain layer established. Exactly one state applies.
+    pub evidence_state: Ggbp1ChainEvidenceState,
+    /// Always true in a verdict: a proof whose cryptography fails is an error, not a verdict.
+    pub cryptography_valid: bool,
     pub authorized: bool,
     pub challenge_nonce: [u8; 32],
-    pub output_hashes: Vec<[u8; 32]>,
+    pub gate_id: [u8; 16],
+    pub gate_configuration_version: u64,
     pub threshold_micro_xtm: u64,
-    pub chain_evidence: Option<Ggbp1EvidenceSource>,
-    pub verified_tip_hash: Option<[u8; 32]>,
-    pub verified_tip_height: Option<u64>,
-    pub verified_at_unix_seconds: u64,
+    /// Kept for the server's own bookkeeping. The bridge reports only their count.
+    pub output_hashes: Vec<[u8; 32]>,
+    /// The evidence source this server is configured to consult, or `None` without a chain view.
+    pub chain_source: Option<Ggbp1EvidenceSource>,
+    /// The confirmation depth the policy demanded, when a chain view is configured.
+    pub minimum_confirmations: Option<u64>,
+    /// The complete chain evidence, present only when every chain check passed.
+    pub chain: Option<Ggbp1ChainEvidence>,
+    /// Why the chain layer refused, when it did.
+    pub chain_refusal: Option<Ggbp1ChainError>,
+    pub checked_at_unix_seconds: u64,
+    /// SHA-256 over the issued challenge, the response, the policy, the evidence and the state.
+    /// Two verdicts share a digest only if they rest on the same proof and the same evidence.
+    pub binding_digest: [u8; 32],
 }
 
 #[derive(Debug, Error)]
@@ -98,6 +113,8 @@ pub enum Ggbp1ServerError {
     ResponseTooLarge,
     #[error("the response does not match a currently issued challenge")]
     ChallengeMismatch,
+    #[error("the response's challenge was issued for a different gate, configuration, or threshold")]
+    GateMismatch,
     #[error("the challenge nonce is unknown")]
     ChallengeNotFound,
     #[error("the challenge is expired")]
@@ -106,8 +123,12 @@ pub enum Ggbp1ServerError {
     ChallengeInProgress,
     #[error("the challenge has already been redeemed")]
     ChallengeRedeemed,
-    #[error("an output has already been used by another experimental proof")]
-    OutputAlreadyRegistered,
+    #[error("the proof lists the same output commitment more than once")]
+    DuplicateCommitment,
+    #[error("an output in this proof was proved by a different subject within the claim window")]
+    OutputClaimedByAnotherSubject,
+    #[error("too many outstanding GGBP-1 output claims")]
+    ClaimCapacity,
     #[error(transparent)]
     ChallengeCodec(#[from] ChallengeError),
     #[error(transparent)]
@@ -129,10 +150,19 @@ struct ChallengeEntry {
     lifecycle: ChallengeLifecycle,
 }
 
+/// Which subject proved an output, until when. Keyed by commitment: the base layer's UTXO set
+/// is keyed by commitment, so it is the output's identity even where no chain view checked the
+/// proof's output hash.
+#[derive(Clone)]
+struct OutputClaim {
+    subject_key: [u8; 32],
+    expires_at_unix_seconds: u64,
+}
+
 #[derive(Default)]
 struct ServerState {
     challenges: BTreeMap<[u8; 32], ChallengeEntry>,
-    output_usage: BTreeMap<[u8; 32], [u8; 32]>,
+    output_claims: BTreeMap<[u8; 32], OutputClaim>,
 }
 
 /// The test-gate server. Its only chain view is explicitly diagnostic unless the caller
@@ -170,8 +200,18 @@ impl Ggbp1TestServer {
         Self::new(network, genesis_hash, Ggbp1ChainPolicy::esmeralda_diagnostic(), Some(chain))
     }
 
-    /// A server with no chain view. It verifies cryptography only and labels every success
-    /// `cryptographically_valid_chain_unverified`.
+    /// A server whose chain view relays a third-party explorer or hosted API. Its best possible
+    /// state is `CHAIN_STATE_REPORTED_UNTRUSTED`.
+    pub fn new_third_party_diagnostic(
+        network: u8,
+        genesis_hash: [u8; 32],
+        chain: Arc<dyn Ggbp1ChainView>,
+    ) -> Self {
+        Self::new(network, genesis_hash, Ggbp1ChainPolicy::esmeralda_third_party_diagnostic(), Some(chain))
+    }
+
+    /// A server with no chain view. It verifies cryptography only and labels every valid proof
+    /// `CRYPTOGRAPHY_VALID_CHAIN_UNVERIFIED`.
     pub fn new_without_chain(network: u8, genesis_hash: [u8; 32]) -> Self {
         Self::new(network, genesis_hash, Ggbp1ChainPolicy::esmeralda_authenticated_node(), None)
     }
@@ -268,6 +308,7 @@ impl Ggbp1TestServer {
     pub async fn submit_response(
         &self,
         response: &[u8],
+        gate: &Ggbp1GateBinding,
         now_unix_seconds: u64,
     ) -> Result<Ggbp1TestVerdict, Ggbp1ServerError> {
         if response.len() > MAX_RESPONSE_BYTES {
@@ -284,6 +325,12 @@ impl Ggbp1TestServer {
                 .ok_or(Ggbp1ServerError::ChallengeNotFound)?;
             if entry.challenge != wire.challenge {
                 return Err(Ggbp1ServerError::ChallengeMismatch);
+            }
+            if entry.challenge.gate_id != gate.gate_id
+                || entry.challenge.gate_configuration_version != gate.gate_configuration_version
+                || entry.challenge.threshold_micro_xtm != gate.threshold_micro_xtm
+            {
+                return Err(Ggbp1ServerError::GateMismatch);
             }
             if now_unix_seconds >= entry.challenge.expires_at_unix_seconds {
                 entry.lifecycle = ChallengeLifecycle::Redeemed;
@@ -305,76 +352,77 @@ impl Ggbp1TestServer {
         };
         let _verify_permit = verify_permit;
 
-        let checked = async {
-            verify_synthetic(&wire.challenge, &wire.proof)?;
-            let chain_result = match &self.chain {
-                Some(chain) => {
-                    let checker = Ggbp1ChainChecker::new(self.network, self.genesis_hash, self.policy.clone());
-                    Some(checker.checked_outputs(chain.as_ref(), &wire.proof.outputs, now_unix_seconds).await?)
-                }
-                None => None,
-            };
-            Ok::<_, Ggbp1ServerError>(chain_result)
+        // Cryptography first. A failure here is an error and the challenge returns to Active, so
+        // the same holder can still answer it correctly before it expires.
+        let cryptography = verify_synthetic(&wire.challenge, &wire.proof)
+            .map_err(Ggbp1ServerError::from)
+            .and_then(|()| {
+                check_distinct_commitments(&wire.proof.outputs).map_err(|_| Ggbp1ServerError::DuplicateCommitment)
+            });
+        if let Err(error) = cryptography {
+            self.restore_active(nonce).await;
+            return Err(error);
         }
-        .await;
 
-        let snapshot = match checked {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                self.restore_active(nonce).await;
-                return Err(error);
+        // Chain evidence second. Every outcome from here on is a classification of a proof whose
+        // cryptography is valid, so it is a verdict and the challenge is spent.
+        let chain_source = self.chain.as_ref().map(|_| self.policy.required_evidence_source);
+        let (evidence_state, chain, chain_refusal) = match &self.chain {
+            None => (Ggbp1ChainEvidenceState::CryptographyValidChainUnverified, None, None),
+            Some(view) => {
+                let checker = Ggbp1ChainChecker::new(self.network, self.genesis_hash, self.policy.clone());
+                match checker
+                    .checked_outputs(view.as_ref(), &wire.proof.outputs, now_unix_seconds)
+                    .await
+                {
+                    Ok(evidence) => (checker.positive_state(&evidence), Some(evidence), None),
+                    Err(error) => (error.evidence_state(), None, Some(error)),
+                }
             }
         };
 
-        let output_hashes = wire
+        let subject_key = to_array(wire.challenge.subject_authentication_public_key.as_bytes());
+        let commitments = wire
             .proof
             .outputs
             .iter()
-            .map(|output| output.output_hash)
+            .map(|output| to_array(output.commitment.as_bytes()))
             .collect::<Vec<_>>();
         {
             let mut state = self.state.lock().await;
-            if output_hashes
-                .iter()
-                .any(|output_hash| state.output_usage.contains_key(output_hash))
-            {
-                drop(state);
-                self.restore_active(nonce).await;
-                return Err(Ggbp1ServerError::OutputAlreadyRegistered);
-            }
-            for output_hash in &output_hashes {
-                state.output_usage.insert(*output_hash, nonce);
-            }
             if let Some(entry) = state.challenges.get_mut(&nonce) {
                 entry.lifecycle = ChallengeLifecycle::Redeemed;
             }
+            if evidence_state.may_record_output_claim() {
+                state.claim_outputs(&commitments, subject_key, now_unix_seconds)?;
+            }
         }
 
-        let (status, chain_evidence, verified_tip_hash, verified_tip_height) = match snapshot {
-            Some(snapshot) if self.policy.permits_positive_verdict(snapshot.source) => (
-                Ggbp1TestVerdictStatus::VerifiedTestOnly,
-                Some(snapshot.source),
-                Some(snapshot.tip_hash),
-                Some(snapshot.tip_height),
-            ),
-            Some(snapshot) => (
-                Ggbp1TestVerdictStatus::CryptographicallyValidChainUnverified,
-                Some(snapshot.source),
-                Some(snapshot.tip_hash),
-                Some(snapshot.tip_height),
-            ),
-            None => (Ggbp1TestVerdictStatus::CryptographicallyValidChainUnverified, None, None, None),
-        };
+        let output_hashes = wire.proof.outputs.iter().map(|output| output.output_hash).collect::<Vec<_>>();
+        let binding_digest = binding_digest(
+            &encode_challenge(&wire.challenge)?,
+            response,
+            evidence_state,
+            chain_source,
+            self.chain.as_ref().map(|_| &self.policy),
+            chain.as_ref(),
+            now_unix_seconds,
+        );
         Ok(Ggbp1TestVerdict {
-            status,
+            evidence_state,
+            cryptography_valid: true,
             authorized: false,
             challenge_nonce: nonce,
-            output_hashes,
+            gate_id: wire.challenge.gate_id,
+            gate_configuration_version: wire.challenge.gate_configuration_version,
             threshold_micro_xtm: wire.challenge.threshold_micro_xtm,
-            chain_evidence,
-            verified_tip_hash,
-            verified_tip_height,
-            verified_at_unix_seconds: now_unix_seconds,
+            output_hashes,
+            chain_source,
+            minimum_confirmations: self.chain.as_ref().map(|_| self.policy.minimum_confirmations),
+            chain,
+            chain_refusal,
+            checked_at_unix_seconds: now_unix_seconds,
+            binding_digest,
         })
     }
 
@@ -386,4 +434,111 @@ impl Ggbp1TestServer {
             }
         }
     }
+}
+
+impl ServerState {
+    /// Binds each commitment to `subject_key` for the claim window. The same subject may prove
+    /// the same output again (a reload, a retry, a new challenge); a different subject may not
+    /// until the claim lapses. The check and the insert happen under one lock, so two concurrent
+    /// proofs by different subjects cannot both claim an output.
+    fn claim_outputs(
+        &mut self,
+        commitments: &[[u8; 32]],
+        subject_key: [u8; 32],
+        now_unix_seconds: u64,
+    ) -> Result<(), Ggbp1ServerError> {
+        self.output_claims
+            .retain(|_, claim| claim.expires_at_unix_seconds > now_unix_seconds);
+        if commitments.iter().any(|commitment| {
+            self.output_claims
+                .get(commitment)
+                .is_some_and(|claim| claim.subject_key != subject_key)
+        }) {
+            return Err(Ggbp1ServerError::OutputClaimedByAnotherSubject);
+        }
+        let new_claims = commitments
+            .iter()
+            .filter(|commitment| !self.output_claims.contains_key(*commitment))
+            .count();
+        if self.output_claims.len() + new_claims > MAX_OUTPUT_CLAIMS {
+            return Err(Ggbp1ServerError::ClaimCapacity);
+        }
+        let expires_at_unix_seconds = now_unix_seconds.saturating_add(GGBP1_OUTPUT_CLAIM_TTL_SECONDS);
+        for commitment in commitments {
+            self.output_claims.insert(
+                *commitment,
+                OutputClaim { subject_key, expires_at_unix_seconds },
+            );
+        }
+        Ok(())
+    }
+}
+
+fn to_array(bytes: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    // Ristretto keys and Pedersen commitments are always 32 bytes; anything else hashes to a
+    // distinct value instead of truncating.
+    if bytes.len() == 32 {
+        out.copy_from_slice(bytes);
+    } else {
+        out.copy_from_slice(&Sha256::digest(bytes));
+    }
+    out
+}
+
+fn put_str(hasher: &mut Sha256, value: &str) {
+    hasher.update((value.len() as u32).to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+/// Binds a verdict to the exact challenge, response, policy, chain evidence and state it rests on.
+fn binding_digest(
+    challenge_bytes: &[u8; CHALLENGE_BYTES],
+    response: &[u8],
+    state: Ggbp1ChainEvidenceState,
+    source: Option<Ggbp1EvidenceSource>,
+    policy: Option<&Ggbp1ChainPolicy>,
+    chain: Option<&Ggbp1ChainEvidence>,
+    checked_at_unix_seconds: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    put_str(&mut hasher, "GGBP1/verdict-binding/v1");
+    hasher.update(challenge_bytes);
+    hasher.update(Sha256::digest(response));
+    put_str(&mut hasher, state.as_str());
+    put_str(&mut hasher, source.map_or("none", Ggbp1EvidenceSource::as_str));
+    match policy {
+        None => hasher.update([0u8]),
+        Some(policy) => {
+            hasher.update([1u8]);
+            hasher.update(policy.minimum_confirmations.to_le_bytes());
+            hasher.update(policy.maximum_tip_age_seconds.to_le_bytes());
+            hasher.update(policy.required_output_version.to_le_bytes());
+            hasher.update(policy.required_output_type.to_le_bytes());
+            hasher.update(policy.required_range_proof_type.to_le_bytes());
+            put_str(&mut hasher, policy.required_evidence_source.as_str());
+        }
+    }
+    match chain {
+        None => hasher.update([0u8]),
+        Some(evidence) => {
+            hasher.update([1u8]);
+            let snapshot = &evidence.snapshot;
+            put_str(&mut hasher, snapshot.source.as_str());
+            hasher.update([snapshot.network]);
+            hasher.update(snapshot.genesis_hash);
+            hasher.update(snapshot.tip_height.to_le_bytes());
+            hasher.update(snapshot.tip_hash);
+            hasher.update(snapshot.tip_timestamp_unix_seconds.to_le_bytes());
+            hasher.update((evidence.outputs.len() as u32).to_le_bytes());
+            for output in &evidence.outputs {
+                hasher.update(output.output_hash);
+                hasher.update(output.mined_height.to_le_bytes());
+                hasher.update(output.mined_block_hash);
+                hasher.update(output.confirmations.to_le_bytes());
+            }
+        }
+    }
+    hasher.update(checked_at_unix_seconds.to_le_bytes());
+    hasher.finalize().into()
 }

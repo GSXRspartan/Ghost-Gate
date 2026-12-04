@@ -7,13 +7,14 @@
 //!   and signatures; it does not prove that any output exists on a chain.
 //! * [`challenge`] is Ghost Gate's exact challenge codec and binding helpers. The gate id,
 //!   configuration version, network and genesis are chosen by Ghost Gate, never by the caller.
-//! * [`chain`] is the explicit, node-asserted evidence layer. Its only positive source is an
-//!   operator-pinned authenticated base node; the plain base-node gRPC source is diagnostic and
-//!   can never produce a positive experimental verdict.
+//! * [`chain`] is the explicit chain-evidence layer, separate from the cryptography. It reports
+//!   one [`Ggbp1ChainEvidenceState`] per proof. Only an operator-pinned authenticated base node
+//!   can earn `CHAIN_STATE_VERIFIED`; plain gRPC and third-party services top out at
+//!   `CHAIN_STATE_REPORTED_UNTRUSTED`.
 //!
-//! [`server::Ggbp1TestServer`] ties those together. Every success value it returns is named
-//! `verified_test_only` or `cryptographically_valid_chain_unverified` and is deliberately not
-//! convertible into a Ghost Gate session, access grant, or Telegram authorization.
+//! [`server::Ggbp1TestServer`] ties those together. Every verdict carries `authorized == false`,
+//! has no session field, and is deliberately not convertible into a Ghost Gate session, access
+//! grant, or Telegram authorization, whatever its evidence state.
 
 pub mod chain;
 pub mod challenge;
@@ -21,16 +22,18 @@ pub mod server;
 pub mod v3;
 
 pub use chain::{
-    Ggbp1ChainChecker, Ggbp1ChainError, Ggbp1ChainPolicy, Ggbp1ChainSnapshot, Ggbp1ChainView,
-    Ggbp1ChainViewError, Ggbp1EvidenceSource, Ggbp1ObservedOutput,
+    Ggbp1ChainChecker, Ggbp1ChainError, Ggbp1ChainEvidence, Ggbp1ChainEvidenceState, Ggbp1ChainPolicy,
+    Ggbp1ChainSnapshot, Ggbp1ChainView, Ggbp1ChainViewError, Ggbp1ChainViewErrorKind,
+    Ggbp1CrossCheckedChainView, Ggbp1EvidenceSource, Ggbp1ObservedOutput, Ggbp1OutputEvidence,
+    check_distinct_commitments,
 };
 pub use challenge::{
     CHALLENGE_BYTES, ESMERALDA_GENESIS_HASH, ESMERALDA_NETWORK, MAINNET_NETWORK,
     decode_challenge, encode_challenge, gate_configuration_version, gate_id_bytes,
 };
 pub use server::{
-    Ggbp1ChallengeRequest, Ggbp1ChallengeView, Ggbp1ServerError, Ggbp1TestServer, Ggbp1TestVerdict,
-    Ggbp1TestVerdictStatus,
+    GGBP1_OUTPUT_CLAIM_TTL_SECONDS, Ggbp1ChallengeRequest, Ggbp1ChallengeView, Ggbp1GateBinding,
+    Ggbp1ServerError, Ggbp1TestServer, Ggbp1TestVerdict,
 };
 pub use v3::{
     GGBP1_EXPERIMENTAL_VERSION, GGBP1_MAX_OUTPUTS, GGBP1_MAX_PROOF_BYTES,

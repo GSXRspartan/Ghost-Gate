@@ -6,8 +6,9 @@
 use async_trait::async_trait;
 use ghost_gate_ggbp1::{
     ESMERALDA_GENESIS_HASH, ESMERALDA_NETWORK, Ggbp1ChainChecker, Ggbp1ChainError,
-    Ggbp1ChainPolicy, Ggbp1ChainSnapshot, Ggbp1ChainView, Ggbp1ChainViewError,
-    Ggbp1EvidenceSource, Ggbp1ObservedOutput, SyntheticOutputWitness,
+    Ggbp1ChainEvidenceState as State, Ggbp1ChainEvidenceState, Ggbp1ChainPolicy, Ggbp1ChainSnapshot,
+    Ggbp1ChainView, Ggbp1ChainViewError, Ggbp1EvidenceSource, Ggbp1ObservedOutput,
+    SyntheticOutputWitness,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tari_crypto::ristretto::{RistrettoPublicKey, RistrettoSecretKey};
@@ -30,6 +31,19 @@ impl Ggbp1ChainView for FixedChain {
         _expected: &ghost_gate_ggbp1::SyntheticStandardOutput,
     ) -> Result<Option<Ggbp1ObservedOutput>, Ggbp1ChainViewError> {
         Ok(self.output.clone())
+    }
+
+    async fn header_hash_at(&self, height: u64) -> Result<Option<[u8; 32]>, Ggbp1ChainViewError> {
+        Ok(honest_header(&self.snapshot, height))
+    }
+}
+
+/// The best chain these mocks describe: block 100 mined the output, block 104 is the tip.
+fn honest_header(snapshot: &Ggbp1ChainSnapshot, height: u64) -> Option<[u8; 32]> {
+    match height {
+        100 => Some([7u8; 32]),
+        h if h == snapshot.tip_height => Some(snapshot.tip_hash),
+        _ => None,
     }
 }
 
@@ -55,6 +69,10 @@ impl Ggbp1ChainView for FlipChain {
         _expected: &ghost_gate_ggbp1::SyntheticStandardOutput,
     ) -> Result<Option<Ggbp1ObservedOutput>, Ggbp1ChainViewError> {
         Ok(Some(self.output.clone()))
+    }
+
+    async fn header_hash_at(&self, height: u64) -> Result<Option<[u8; 32]>, Ggbp1ChainViewError> {
+        Ok(honest_header(&self.snapshot, height))
     }
 }
 
@@ -107,6 +125,16 @@ fn checker() -> Ggbp1ChainChecker {
         ESMERALDA_GENESIS_HASH,
         Ggbp1ChainPolicy::synthetic_test_fixture(),
     )
+}
+
+/// Runs the checker and returns the evidence state a verdict would report for it.
+async fn state_of(snapshot: Ggbp1ChainSnapshot, output: Option<Ggbp1ObservedOutput>) -> Ggbp1ChainEvidenceState {
+    let chain = FixedChain { snapshot, output };
+    let checker = checker();
+    match checker.checked_outputs(&chain, &[expected_output()], NOW + 1).await {
+        Ok(evidence) => checker.positive_state(&evidence),
+        Err(error) => error.evidence_state(),
+    }
 }
 
 async fn assert_ok(snapshot: Ggbp1ChainSnapshot, output: Ggbp1ObservedOutput) {
@@ -283,4 +311,146 @@ async fn a_tip_change_during_check_fails_closed() {
         calls: AtomicUsize::new(0),
     };
     assert!(checker().checked_outputs(&chain, &[expected_output()], NOW + 1).await.is_err());
+}
+#[tokio::test]
+async fn each_refusal_maps_to_its_evidence_state() {
+    let fixture = || snapshot(Ggbp1EvidenceSource::SyntheticFixture);
+    assert_eq!(state_of(fixture(), Some(observed())).await, State::ChainStateVerified);
+    assert_eq!(state_of(fixture(), None).await, State::OutputNotFound);
+
+    let mut spent = observed();
+    spent.is_unspent = false;
+    assert_eq!(state_of(fixture(), Some(spent)).await, State::OutputSpent);
+
+    let mut shallow = observed();
+    shallow.mined_height = 103;
+    shallow.confirmations = 2;
+    shallow.maturity_height = 103;
+    shallow.effective_lock_height = Some(103);
+    // 103 is not in this mock's best chain, so the header check would also refuse it; the
+    // confirmation rule runs first.
+    let mut policy_checker = checker();
+    policy_checker.policy.minimum_confirmations = 3;
+    let chain = FixedChain { snapshot: fixture(), output: Some(shallow) };
+    let error = policy_checker
+        .checked_outputs(&chain, &[expected_output()], NOW + 1)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Ggbp1ChainError::InsufficientConfirmations));
+    assert_eq!(error.evidence_state(), State::OutputImmature);
+
+    let mut immature = observed();
+    immature.maturity_height = 200;
+    immature.effective_lock_height = Some(200);
+    assert_eq!(state_of(fixture(), Some(immature)).await, State::OutputImmature);
+
+    let mut wrong_commitment = observed();
+    wrong_commitment.commitment = SyntheticOutputWitness::new(
+        [1u8; 32],
+        1_000_000,
+        RistrettoSecretKey::from(99u64),
+        RistrettoSecretKey::from(31u64),
+    )
+    .public
+    .commitment;
+    assert_eq!(state_of(fixture(), Some(wrong_commitment)).await, State::OutputMismatch);
+
+    let mut format = observed();
+    format.range_proof_type = 1;
+    assert_eq!(state_of(fixture(), Some(format)).await, State::OutputUnsupported);
+
+    let mut stale = fixture();
+    stale.tip_timestamp_unix_seconds = NOW - 3_600;
+    assert_eq!(state_of(stale, Some(observed())).await, State::ChainEvidenceStale);
+
+    let mut future = fixture();
+    future.tip_timestamp_unix_seconds = NOW + 3_600;
+    assert_eq!(state_of(future, Some(observed())).await, State::ChainEvidenceStale);
+
+    let mut unsynced = fixture();
+    unsynced.is_synced = false;
+    assert_eq!(state_of(unsynced, Some(observed())).await, State::ChainEvidenceUnavailable);
+
+    let mut mainnet = fixture();
+    mainnet.network = ghost_gate_ggbp1::MAINNET_NETWORK;
+    assert_eq!(state_of(mainnet, Some(observed())).await, State::ChainBindingMismatch);
+}
+
+/// An output the view places in a block that is not its own best-chain header at that height
+/// is a fork output, even if the view's flag says otherwise.
+#[tokio::test]
+async fn an_output_mined_in_a_block_off_the_best_chain_is_refused() {
+    let mut forked = observed();
+    forked.mined_block_hash = [66u8; 32];
+    assert!(forked.is_in_best_chain, "the view mislabels the fork output");
+    let chain = FixedChain {
+        snapshot: snapshot(Ggbp1EvidenceSource::SyntheticFixture),
+        output: Some(forked),
+    };
+    let error = checker()
+        .checked_outputs(&chain, &[expected_output()], NOW + 1)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Ggbp1ChainError::OutputNotInBestChain));
+    assert_eq!(error.evidence_state(), State::OutputMismatch);
+}
+
+/// Contradictory depth data from a view is a malformed answer, not a pass.
+#[tokio::test]
+async fn contradictory_confirmation_data_is_refused() {
+    let mut inflated = observed();
+    inflated.confirmations = 500;
+    assert_eq!(
+        state_of(snapshot(Ggbp1EvidenceSource::SyntheticFixture), Some(inflated)).await,
+        State::OutputMismatch
+    );
+    let mut future_block = observed();
+    future_block.mined_height = 105;
+    assert_eq!(
+        state_of(snapshot(Ggbp1EvidenceSource::SyntheticFixture), Some(future_block)).await,
+        State::OutputMismatch
+    );
+}
+
+#[tokio::test]
+async fn a_view_without_header_lookups_cannot_verify() {
+    struct NoHeaders(FixedChain);
+    #[async_trait]
+    impl Ggbp1ChainView for NoHeaders {
+        async fn snapshot(&self) -> Result<Ggbp1ChainSnapshot, Ggbp1ChainViewError> {
+            self.0.snapshot().await
+        }
+        async fn output(
+            &self,
+            expected: &ghost_gate_ggbp1::SyntheticStandardOutput,
+        ) -> Result<Option<Ggbp1ObservedOutput>, Ggbp1ChainViewError> {
+            self.0.output(expected).await
+        }
+    }
+    let chain = NoHeaders(FixedChain {
+        snapshot: snapshot(Ggbp1EvidenceSource::SyntheticFixture),
+        output: Some(observed()),
+    });
+    let error = checker()
+        .checked_outputs(&chain, &[expected_output()], NOW + 1)
+        .await
+        .unwrap_err();
+    assert_eq!(error.evidence_state(), State::ChainEvidenceUnavailable);
+}
+
+#[test]
+fn source_trust_is_fixed_by_policy_and_never_by_label_alone() {
+    let authenticated = Ggbp1ChainPolicy::esmeralda_authenticated_node();
+    assert!(authenticated.permits_positive_verdict(Ggbp1EvidenceSource::OperatorPinnedAuthenticatedBaseNode));
+    for source in [
+        Ggbp1EvidenceSource::UntrustedBaseNodeRpc,
+        Ggbp1EvidenceSource::ThirdPartyServiceAssertion,
+        Ggbp1EvidenceSource::SyntheticFixture,
+    ] {
+        assert!(!authenticated.permits_positive_verdict(source), "{}", source.as_str());
+        assert!(!Ggbp1ChainPolicy::esmeralda_diagnostic().permits_positive_verdict(source));
+        assert!(!Ggbp1ChainPolicy::esmeralda_third_party_diagnostic().permits_positive_verdict(source));
+    }
+    assert!(!Ggbp1ChainPolicy::esmeralda_authenticated_node().permit_synthetic_fixtures);
+    assert!(!Ggbp1ChainPolicy::esmeralda_diagnostic().permit_synthetic_fixtures);
 }

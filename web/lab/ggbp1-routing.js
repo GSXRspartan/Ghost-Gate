@@ -420,39 +420,64 @@ export function validateVerdict(verdict, { gate } = {}) {
     if (verdict.testOnly !== true) fail("unsafe-verdict", "the bridge did not mark the GGBP-1 verdict as test-only");
     if (verdict.authorized !== false) fail("unsafe-verdict", "the bridge claimed GGBP-1 authorization; this flow cannot authorize");
     if (verdict.session !== null) fail("unsafe-verdict", "the bridge attached a session to a GGBP-1 test verdict");
-    const status = String(verdict.status || "");
-    if (status !== "cryptographically_valid_chain_unverified" && status !== "verified_test_only") {
-        fail("bad-verdict", `unexpected GGBP-1 verdict status: ${status || "missing"}`);
-    }
+    const status = String(verdict.evidenceState || verdict.status || "");
+    const known = GGBP1_VERDICT_TEXT[status];
+    if (!known) fail("bad-verdict", `unexpected GGBP-1 verdict status: ${status || "missing"}`);
     if (gate && verdict.thresholdRaw != null && String(verdict.thresholdRaw) !== String(gate.thresholdRaw)) {
         fail("bad-verdict", "the verdict threshold does not match the selected gate");
     }
-    if (status === "cryptographically_valid_chain_unverified" && verdict.chainEvidence != null) {
+    const unverified = status === "CRYPTOGRAPHY_VALID_CHAIN_UNVERIFIED" || status === "cryptographically_valid_chain_unverified";
+    if (unverified && verdict.chainEvidence != null) {
         fail("bad-verdict", "the verdict claims chain evidence while labelling it unverified");
     }
+    // Only the operator's own pinned node may stand behind a verified chain state.
+    if (status === "CHAIN_STATE_VERIFIED" && verdict.chainEvidence !== "operator_pinned_authenticated_base_node") {
+        fail("bad-verdict", "the verdict claims verified chain state without an operator-pinned node");
+    }
+    const outputs = Number.isInteger(verdict.outputCount) ? verdict.outputCount
+        : Array.isArray(verdict.outputHashes) ? verdict.outputHashes.length : "unknown";
     const detail = [
         "authorized=false",
         "session=null",
-        `chain evidence=${verdict.chainEvidence == null ? "none" : String(verdict.chainEvidence)}`,
-        `outputs=${Array.isArray(verdict.outputHashes) ? verdict.outputHashes.length : "unknown"}`,
-    ].join(" · ");
-    if (status === "verified_test_only") {
-        return {
-            status,
-            kind: "warn",
-            title: "TEST PROOF VERIFIED — NOT AUTHORIZING",
-            body: "The GGBP-1 v3 proof and the configured test-only chain evidence passed. This is not an access grant: no session was issued, and no real L1 holdings were authenticated for access.",
-            detail,
-        };
-    }
-    return {
-        status,
-        kind: "warn",
-        title: "CRYPTOGRAPHY VALID — L1 CHAIN UNVERIFIED",
-        body: "The GGBP-1 v3 arithmetic and signatures verify. This bridge has no authenticated Esmeralda L1 chain view, so it did NOT check that the outputs exist or are unspent and did not authenticate any minimum holding on chain. No L1 access or session was issued.",
-        detail,
-    };
+        `evidence=${status}`,
+        `chain source=${verdict.chainEvidence == null ? "none" : String(verdict.chainEvidence)}`,
+        verdict.chainTipHeight == null ? null : `tip height=${verdict.chainTipHeight}`,
+        verdict.chainRefusal == null ? null : `reason=${String(verdict.chainRefusal)}`,
+        `outputs=${outputs}`,
+    ].filter(Boolean).join(" · ");
+    return { status, kind: "warn", title: known[0], body: known[1], detail };
 }
+
+const NO_GRANT = " No Ghost Gate session, access grant or Telegram authorization was issued.";
+const GGBP1_VERDICT_TEXT = Object.freeze({
+    CRYPTOGRAPHY_VALID_CHAIN_UNVERIFIED: ["CRYPTOGRAPHY VALID — L1 CHAIN UNVERIFIED",
+        "The GGBP-1 v3 arithmetic and signatures verify. This bridge has no Esmeralda L1 chain view, so it did NOT check that the outputs exist or are unspent." + NO_GRANT],
+    cryptographically_valid_chain_unverified: ["CRYPTOGRAPHY VALID — L1 CHAIN UNVERIFIED",
+        "The GGBP-1 v3 arithmetic and signatures verify. This bridge has no authenticated Esmeralda L1 chain view, so it did NOT check that the outputs exist or are unspent." + NO_GRANT],
+    verified_test_only: ["TEST PROOF VERIFIED — NOT AUTHORIZING",
+        "The GGBP-1 v3 proof and the configured test-only chain evidence passed." + NO_GRANT],
+    CHAIN_STATE_VERIFIED: ["L1 CHAIN STATE VERIFIED — NOT AUTHORIZING",
+        "The proof verifies and the operator's own Esmeralda node confirms every output exists, matches, is unspent and is confirmed. This is still a test: it is not an access grant." + NO_GRANT],
+    CHAIN_STATE_REPORTED_UNTRUSTED: ["CHAIN STATE REPORTED — UNTRUSTED SOURCE",
+        "The proof verifies and an untrusted chain source reported the outputs as valid. That source is not authenticated, so this is not verified chain state." + NO_GRANT],
+    CHAIN_EVIDENCE_UNAVAILABLE: ["CHAIN EVIDENCE UNAVAILABLE",
+        "The proof verifies, but the Esmeralda chain view could not answer. Chain state was not verified." + NO_GRANT],
+    CHAIN_EVIDENCE_INCONSISTENT: ["CHAIN EVIDENCE INCONSISTENT",
+        "The proof verifies, but independent chain sources disagreed. Chain state was not verified." + NO_GRANT],
+    CHAIN_EVIDENCE_STALE: ["CHAIN EVIDENCE STALE",
+        "The proof verifies, but the chain tip was too old or changed during the check. Try again with a new proof." + NO_GRANT],
+    CHAIN_BINDING_MISMATCH: ["CHAIN BINDING MISMATCH",
+        "The chain view is not the pinned Esmeralda chain. Chain state was not verified." + NO_GRANT],
+    OUTPUT_NOT_FOUND: ["OUTPUT NOT FOUND ON L1",
+        "The proof's arithmetic verifies, but at least one proved output is not an unspent Esmeralda output." + NO_GRANT],
+    OUTPUT_SPENT: ["OUTPUT SPENT", "At least one proved output has been spent on Esmeralda." + NO_GRANT],
+    OUTPUT_IMMATURE: ["OUTPUT NOT YET CONFIRMED",
+        "At least one proved output is below the maturity or confirmation requirement. Wait for more blocks and try again." + NO_GRANT],
+    OUTPUT_MISMATCH: ["OUTPUT MISMATCH",
+        "The chain's output differs from the proved output, or is not in the best chain." + NO_GRANT],
+    OUTPUT_UNSUPPORTED: ["OUTPUT FORMAT UNSUPPORTED",
+        "At least one proved output uses a format, covenant or lock this verifier cannot evaluate." + NO_GRANT],
+});
 
 /**
  * The explicit Connect Wallet preflight. It asks the wallet for an account and nothing else:
