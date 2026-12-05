@@ -49,7 +49,9 @@ time.workspace = true
 # The proof service's loopback HTTP server and the bridge's client side.
 reqwest = { version = "0.12", features = ["json"] }
 # The same tonic the minotari_app_grpc 6.0.1-pre.2 stack resolves.
-tonic = "0.13.1"
+# tls-native-roots: enables rustls-native-certs so BaseNodeClient::connect("https://…")
+# can verify server certificates against the platform CA store.
+tonic = { version = "0.13.1", features = ["tls-native-roots"] }
 
 [dev-dependencies]
 # An in-process base node for the end-to-end tests. It compiles the whole node stack, which is

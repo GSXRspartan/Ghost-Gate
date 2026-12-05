@@ -6369,6 +6369,7 @@ dependencies = [
  "percent-encoding",
  "pin-project 1.2.0",
  "prost 0.13.5",
+ "rustls-native-certs",
  "socket2 0.5.10",
  "tokio",
  "tokio-rustls",
