@@ -70,6 +70,15 @@ pub struct RemoteBaseNodeGgbp1ChainView {
     genesis_hash: [u8; 32],
 }
 
+impl std::fmt::Debug for RemoteBaseNodeGgbp1ChainView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteBaseNodeGgbp1ChainView")
+            .field("source", &self.source)
+            .field("network", &self.network)
+            .finish_non_exhaustive()
+    }
+}
+
 impl RemoteBaseNodeGgbp1ChainView {
     /// Connect, fetch network identity and genesis, verify they match the expected values, and
     /// determine the evidence source. `pin` enables the loopback + identity check; pass `None`

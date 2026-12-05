@@ -79,23 +79,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "annotate-snippets"
-version = "0.12.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0258346f92c78dbc5b336b9a5b27c64447aa10643bc64e651db2edb145361564"
-dependencies = [
- "anstyle",
- "memchr",
- "unicode-width",
-]
-
-[[package]]
-name = "anstyle"
-version = "1.0.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
-
-[[package]]
 name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -140,12 +123,6 @@ name = "array-const-fn-init"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8bcb85e548c05d407fa6faff46b750ba287714ef32afc0f5e15b4641ffd6affb"
-
-[[package]]
-name = "arraydeque"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
 
 [[package]]
 name = "arrayref"
@@ -548,6 +525,16 @@ checksum = "3264e2574e9ef2b53ce6f536dea83a69ac0bc600b762d1523ff83fe07230ce30"
 dependencies = [
  "byteorder",
  "cipher 0.4.4",
+]
+
+[[package]]
+name = "cargo_toml"
+version = "0.20.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88da5a13c620b4ca0078845707ea9c3faf11edbc3ffd8497d11d686211cd1ac0"
+dependencies = [
+ "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -1475,15 +1462,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "encoding_rs_io"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fba3fe847045ecff794b9c138293a80db914678c453ad63fbf0c6a9eb6e00b22"
-dependencies = [
- "encoding_rs",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1828,7 +1806,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tari_crypto 0.23.4",
+ "tari_crypto",
  "tari_ootle_wallet_crypto",
  "tari_script",
  "tari_template_lib_types",
@@ -1861,7 +1839,7 @@ dependencies = [
  "async-trait",
  "rand 0.10.4",
  "sha2",
- "tari_crypto 0.23.4",
+ "tari_crypto",
  "tari_script",
  "tari_utilities",
  "thiserror 2.0.21",
@@ -1891,7 +1869,7 @@ dependencies = [
  "tari_common_types",
  "tari_comms",
  "tari_comms_dht",
- "tari_crypto 0.23.4",
+ "tari_crypto",
  "tari_p2p",
  "tari_script",
  "tari_shutdown",
@@ -1926,7 +1904,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tari_crypto 0.23.4",
+ "tari_crypto",
  "tari_template_lib_types",
  "thiserror 2.0.21",
  "time",
@@ -1954,16 +1932,6 @@ dependencies = [
  "faster-hex",
  "serde",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "granit-parser"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8"
-dependencies = [
- "arraydeque",
- "smallvec",
 ]
 
 [[package]]
@@ -2966,6 +2934,7 @@ dependencies = [
  "mock_instant",
  "serde",
  "serde-value",
+ "serde_yaml",
  "thiserror 2.0.21",
  "typemap-ors",
  "unicode-segmentation",
@@ -2994,7 +2963,7 @@ dependencies = [
  "hex",
  "reqwest",
  "serde_json",
- "tari_crypto 0.23.4",
+ "tari_crypto",
  "tari_hashing",
  "tari_script",
  "tari_template_lib_types",
@@ -3106,7 +3075,7 @@ dependencies = [
  "tari_common_types",
  "tari_comms",
  "tari_core",
- "tari_crypto 0.23.4",
+ "tari_crypto",
  "tari_features",
  "tari_max_size",
  "tari_node_components",
@@ -3122,9 +3091,9 @@ dependencies = [
 
 [[package]]
 name = "minotari_ledger_wallet_common"
-version = "6.2.0"
+version = "6.0.1-pre.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5b5d5d37a4204a191ca7b6d8adb315e35240652105fa1ccdfdf1e6fac795a3f"
+checksum = "f86ea7a763dca5b53d0d0b80947c9423e5153f8d8aead646ff0b4a26215500d8"
 dependencies = [
  "borsh",
  "bs58",
@@ -3199,7 +3168,7 @@ dependencies = [
  "tari_common_types",
  "tari_comms",
  "tari_comms_dht",
- "tari_crypto 0.23.4",
+ "tari_crypto",
  "tari_hashing",
  "tari_p2p",
  "tari_script",
@@ -3568,7 +3537,7 @@ dependencies = [
 name = "ootle_byte_type"
 version = "0.14.0"
 dependencies = [
- "tari_crypto 0.23.4",
+ "tari_crypto",
  "tari_template_lib_types",
 ]
 
@@ -4797,20 +4766,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde-saphyr"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
-dependencies = [
- "annotate-snippets",
- "encoding_rs_io",
- "granit-parser",
- "num-traits",
- "serde_core",
- "smallvec",
-]
-
-[[package]]
 name = "serde-value"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4933,6 +4888,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e3e1f009f778cdbecbd83d92c8b5533674e252db47b03821440c8c53d6606ff"
 dependencies = [
  "regex",
+]
+
+[[package]]
+name = "serde_yaml"
+version = "0.9.34+deprecated"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
+dependencies = [
+ "indexmap 2.14.2",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml",
 ]
 
 [[package]]
@@ -5361,34 +5329,35 @@ dependencies = [
 
 [[package]]
 name = "tari_common"
-version = "6.2.0"
+version = "6.0.1-pre.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eabb72be862c6073f432e909531a54bee10f28b886e6178056fb3b86487eb250"
+checksum = "870b8a4650ec1b153d2dd754b98d52d830ddaf4288cd68e1563b96cad36a952c"
 dependencies = [
  "anyhow",
+ "cargo_toml 0.20.5",
  "config",
  "dirs-next",
  "git2",
- "libc",
  "log",
  "log4rs",
  "multiaddr",
  "path-clean",
  "prost-build 0.11.9",
  "serde",
- "serde-saphyr",
- "serde-value",
  "serde_json",
+ "serde_yaml",
  "sha2",
  "tari_features",
+ "tempfile",
  "thiserror 2.0.21",
+ "toml 0.5.11",
 ]
 
 [[package]]
 name = "tari_common_sqlite"
-version = "6.1.0"
+version = "6.0.1-pre.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3618c0962190b10972e4bb986df2a9c9bf938fe96eda3d393fc03d78634f101"
+checksum = "4bf9b5e7756e937d3e7d9b05b7e0ef7e6609e171a8de605185917816d8cbd768"
 dependencies = [
  "diesel",
  "diesel_migrations",
@@ -5431,7 +5400,7 @@ dependencies = [
  "strum_macros",
  "subtle",
  "tari_common",
- "tari_crypto 0.23.4",
+ "tari_crypto",
  "tari_hashing",
  "tari_max_size",
  "tari_utilities",
@@ -5442,9 +5411,9 @@ dependencies = [
 
 [[package]]
 name = "tari_comms"
-version = "6.1.0"
+version = "6.0.1-pre.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f062156516b8871ea15364ae64a9a94d2a56d210a0f1da95e0fe69a9322a35d1"
+checksum = "3eb7aa2a8fe6e4537ed469a4c1ce00319657d58671ee749205ad71cad548a3ff"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5474,7 +5443,7 @@ dependencies = [
  "snow",
  "tari_common",
  "tari_common_sqlite",
- "tari_crypto 0.24.1",
+ "tari_crypto",
  "tari_shutdown",
  "tari_storage",
  "tari_utilities",
@@ -5490,9 +5459,9 @@ dependencies = [
 
 [[package]]
 name = "tari_comms_dht"
-version = "6.1.0"
+version = "6.0.1-pre.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7fc73441d9436640e0e87d471c694843d02e7194ec434de67d0425b4130a5494"
+checksum = "19f3c3ed0e39f4d6bff7082ed1822ef2f243f6c6b01d6ff575b49e0f03cec59f"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -5504,6 +5473,7 @@ dependencies = [
  "diesel_migrations",
  "digest 0.10.7",
  "futures 0.3.34",
+ "futures-util",
  "log",
  "pin-project 0.4.30",
  "prost 0.13.5",
@@ -5513,7 +5483,7 @@ dependencies = [
  "tari_common_sqlite",
  "tari_comms",
  "tari_comms_rpc_macros",
- "tari_crypto 0.24.1",
+ "tari_crypto",
  "tari_shutdown",
  "tari_utilities",
  "thiserror 2.0.21",
@@ -5524,13 +5494,13 @@ dependencies = [
 
 [[package]]
 name = "tari_comms_rpc_macros"
-version = "6.2.0"
+version = "6.0.1-pre.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecad0bfdb8d762b4b5568c0d94a8fed446f0cc6de41fabf6ed32336df36cb311"
+checksum = "c10e68367e99d78fc451c846492b15756c1820e7aa37df4967c5a9b3550bc755"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -5574,7 +5544,7 @@ dependencies = [
  "tari_comms",
  "tari_comms_dht",
  "tari_comms_rpc_macros",
- "tari_crypto 0.23.4",
+ "tari_crypto",
  "tari_features",
  "tari_hashing",
  "tari_max_size",
@@ -5617,28 +5587,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tari_crypto"
-version = "0.24.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bf61b07686b111eff5bf2e4509cc49dbbf9745c85697db864ae135970f3d09d"
-dependencies = [
- "blake2 0.10.6",
- "borsh",
- "curve25519-dalek 5.0.0",
- "digest 0.10.7",
- "log",
- "rand_chacha 0.10.0",
- "rand_core 0.10.1",
- "serde",
- "sha3",
- "snafu 0.7.5",
- "subtle",
- "tari_bulletproofs_plus",
- "tari_utilities",
- "zeroize",
-]
-
-[[package]]
 name = "tari_engine_types"
 version = "0.42.0"
 dependencies = [
@@ -5660,7 +5608,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tari_bor",
- "tari_crypto 0.23.4",
+ "tari_crypto",
  "tari_hashing",
  "tari_ootle_template_metadata",
  "tari_template_abi",
@@ -5670,9 +5618,9 @@ dependencies = [
 
 [[package]]
 name = "tari_features"
-version = "6.2.0"
+version = "6.0.1-pre.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c85caa6bd38c6253e69883faba4f207cc03175c434a4adc9ce3f2632431fd2dc"
+checksum = "292068df1adb8f4cb009bda9c2b92be460ba01d5e6ef2e547a143bc0bf8a529e"
 
 [[package]]
 name = "tari_hashing"
@@ -5683,17 +5631,16 @@ dependencies = [
  "blake2 0.10.6",
  "borsh",
  "digest 0.10.7",
- "tari_crypto 0.23.4",
+ "tari_crypto",
 ]
 
 [[package]]
 name = "tari_max_size"
-version = "6.2.0"
+version = "6.0.1-pre.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53e6b2bace619504e4c9a3762e4135a20ec011c8facd9df18247a211c7c4e232"
+checksum = "3069d95261b5974ae135709b9f2d1c9a6b77e191d816ecabc0486429b891bed4"
 dependencies = [
  "borsh",
- "integer-encoding",
  "serde",
  "tari_utilities",
  "thiserror 2.0.21",
@@ -5713,14 +5660,14 @@ dependencies = [
 
 [[package]]
 name = "tari_mmr"
-version = "6.2.0"
+version = "6.0.1-pre.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2607c08700eb920465d63b23853e2bddaa024365ad0ffd75bd7a96d7ba2ce201"
+checksum = "a7ba8982849e48d2358ad9ad7a7b4901a55418deeda49c71cb799902cc32a90f"
 dependencies = [
  "borsh",
  "digest 0.10.7",
  "serde",
- "tari_crypto 0.24.1",
+ "tari_crypto",
  "tari_utilities",
  "thiserror 2.0.21",
 ]
@@ -5766,7 +5713,7 @@ dependencies = [
  "rand 0.10.4",
  "serde",
  "tari_bor",
- "tari_crypto 0.23.4",
+ "tari_crypto",
  "tari_engine_types",
  "tari_hashing",
  "tari_ootle_template_metadata",
@@ -5779,7 +5726,7 @@ name = "tari_ootle_template_metadata"
 version = "0.13.0"
 dependencies = [
  "borsh",
- "cargo_toml",
+ "cargo_toml 0.22.3",
  "gix-hash",
  "hex",
  "minicbor",
@@ -5807,7 +5754,7 @@ dependencies = [
  "ootle_byte_type",
  "rand 0.10.4",
  "subtle",
- "tari_crypto 0.23.4",
+ "tari_crypto",
  "tari_engine_types",
  "tari_hashing",
  "tari_ootle_common_types",
@@ -5819,9 +5766,9 @@ dependencies = [
 
 [[package]]
 name = "tari_p2p"
-version = "6.1.0"
+version = "6.0.1-pre.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24f0dd5110a1d69166d7c6508550a3f1cb4a1a79e6a5d2413a8fe548874e2396"
+checksum = "3ebc44d02cdca356d20c075d528a81a299b2d936526a0a3903867e8f44b2fb71"
 dependencies = [
  "anyhow",
  "futures 0.3.34",
@@ -5860,7 +5807,7 @@ dependencies = [
  "serde",
  "sha2",
  "sha3",
- "tari_crypto 0.23.4",
+ "tari_crypto",
  "tari_max_size",
  "tari_utilities",
  "thiserror 2.0.21",
@@ -5868,9 +5815,9 @@ dependencies = [
 
 [[package]]
 name = "tari_service_framework"
-version = "6.2.0"
+version = "6.0.1-pre.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b81eb21d2f3d412d7206505f93ac3c461db152a4a975715903a99ae52071d66"
+checksum = "7ba50af1b53368d0441564de6f3eb574486b1a9b581598f8e1ff2c32ad8d5931"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5884,18 +5831,18 @@ dependencies = [
 
 [[package]]
 name = "tari_shutdown"
-version = "6.2.0"
+version = "6.0.1-pre.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff156f0d954dcf1381e0cf417e958904e332dfbe37d0fba15d105f880f83b638"
+checksum = "21d522de7fbf057e3613edbde98bf071bfc324b835e726bebe5d440d47603fa5"
 dependencies = [
  "futures 0.3.34",
 ]
 
 [[package]]
 name = "tari_storage"
-version = "6.2.0"
+version = "6.0.1-pre.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6061ff2165e5688d493ef1ef4bd891d09d57daa960c7a23de1444e7db81bf01"
+checksum = "4983a8c1cb87c03249f53867508dc1877cf04f370cff5acb09eae1b6eda79e1b"
 dependencies = [
  "bincode",
  "lmdb-zero",
@@ -5953,9 +5900,9 @@ dependencies = [
 
 [[package]]
 name = "tari_test_utils"
-version = "6.2.0"
+version = "6.0.1-pre.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b3800e49d21cfd999ba2eb9806fcf02f6ac8a671b91138c0908cc582eded6f1"
+checksum = "4ace70af78f5f70ed3cf8dac1cd4528277ee7faab5ab3445b0aae3745ce5cc02"
 dependencies = [
  "futures 0.3.34",
  "rand 0.10.4",
@@ -5998,7 +5945,7 @@ dependencies = [
  "strum_macros",
  "tari_common",
  "tari_common_types",
- "tari_crypto 0.23.4",
+ "tari_crypto",
  "tari_hashing",
  "tari_max_size",
  "tari_mmr",
@@ -6033,7 +5980,7 @@ dependencies = [
  "strum_macros",
  "tari_common_sqlite",
  "tari_common_types",
- "tari_crypto 0.23.4",
+ "tari_crypto",
  "tari_hashing",
  "tari_script",
  "tari_service_framework",
@@ -6277,6 +6224,15 @@ dependencies = [
  "libc",
  "pin-project-lite",
  "tokio",
+]
+
+[[package]]
+name = "toml"
+version = "0.5.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4f7f0dd8d50a853a531c426359045b1998f04219d88799810762cd4ad314234"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -6594,12 +6550,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
 
 [[package]]
-name = "unicode-width"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
-
-[[package]]
 name = "unicode-xid"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6623,6 +6573,12 @@ checksum = "e0a303d30665362d9680d7d91d78b23f5f899504d4f08b3c4cf08d055d87c0ad"
 dependencies = [
  "destructure_traitobject",
 ]
+
+[[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "unsigned-varint"
