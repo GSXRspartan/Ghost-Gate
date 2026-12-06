@@ -359,6 +359,10 @@ async fn each_refusal_maps_to_its_evidence_state() {
     format.range_proof_type = 1;
     assert_eq!(state_of(fixture(), Some(format)).await, State::OutputUnsupported);
 
+    let mut unsupported_covenant = observed();
+    unsupported_covenant.covenant_is_supported = Some(false);
+    assert_eq!(state_of(fixture(), Some(unsupported_covenant)).await, State::OutputUnsupported);
+
     let mut stale = fixture();
     stale.tip_timestamp_unix_seconds = NOW - 3_600;
     assert_eq!(state_of(stale, Some(observed())).await, State::ChainEvidenceStale);

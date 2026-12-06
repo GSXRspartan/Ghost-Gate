@@ -214,13 +214,7 @@ impl Ggbp1ChainView for RemoteBaseNodeGgbp1ChainView {
             }
         };
 
-        // An empty covenant bytes field means no covenant constraints; treat it as supported.
-        // A non-empty covenant is a constraint we cannot evaluate without the full covenant engine.
-        let covenant_is_supported = if output.covenant.is_empty() {
-            Some(true)
-        } else {
-            Some(false)
-        };
+        let covenant_is_supported = Some(is_supported_covenant(&output.covenant));
 
         // FetchMatchingUtxos: the node returns only outputs unspent at the current tip.
         let is_unspent = check_utxo_unspent(&mut client, expected.output_hash).await?;
@@ -446,4 +440,84 @@ fn array_32(bytes: &[u8], field: &str) -> Result<[u8; 32], Ggbp1ChainViewError> 
     bytes
         .try_into()
         .map_err(|_| Ggbp1ChainViewError::malformed(format!("{field} must be exactly 32 bytes")))
+}
+
+/// Returns `true` for covenants that place no spending restrictions on this output.
+///
+/// The covenant bytes in the gRPC `TransactionOutput.covenant` field are Borsh-encoded by
+/// `minotari_app_grpc` (varint length prefix followed by the raw `Covenant::to_bytes()` bytes).
+/// Three forms are accepted:
+///
+/// * `[]` — genuinely empty bytes; arises in synthetic test fixtures where the proto field is left
+///   at its protobuf-3 default.
+/// * `[0x00]` — Borsh varint(0): a zero-token covenant (`Covenant::new()`) from a real gRPC
+///   response. The consensus engine treats a zero-token covenant as an unconditional pass.
+/// * `[0x01, 0x20]` — Borsh varint(1) followed by `FILTER_IDENTITY` (0x20). A single-token
+///   identity covenant that matches all outputs unconditionally. `minotari_app_grpc` v6.0.1-pre.2
+///   serialises standard Tari Universe wallet outputs in this form.
+///
+/// Every other byte sequence either represents a covenant that requires the full Tari evaluation
+/// engine (spending-transaction context and the full output set), or is not a valid Borsh-encoded
+/// covenant at all. This verifier does not implement the evaluation engine, so all other byte
+/// sequences are classified as unsupported.
+fn is_supported_covenant(bytes: &[u8]) -> bool {
+    matches!(bytes, [] | [0x00] | [0x01, 0x20])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covenant_fixture_empty_is_supported() {
+        // Truly empty bytes — from a synthetic test fixture where the proto field is unset.
+        assert!(is_supported_covenant(&[]));
+    }
+
+    #[test]
+    fn covenant_grpc_borsh_empty_is_supported() {
+        // Borsh varint(0): what the gRPC server sends for a zero-token covenant (Covenant::new()).
+        assert!(is_supported_covenant(&[0x00]));
+    }
+
+    #[test]
+    fn covenant_grpc_borsh_identity_is_supported() {
+        // Borsh varint(1) + FILTER_IDENTITY (0x20): what minotari_app_grpc sends for a standard
+        // Tari Universe wallet output whose covenant is a single FILTER_IDENTITY token.
+        assert!(is_supported_covenant(&[0x01, 0x20]));
+    }
+
+    #[test]
+    fn covenant_bare_identity_byte_is_unsupported() {
+        // [0x20] alone is not a valid Borsh-encoded covenant from the gRPC server: Borsh would
+        // decode it as varint(32) requesting 32 more bytes that are absent. The server never
+        // emits this form.
+        assert!(!is_supported_covenant(&[0x20]));
+    }
+
+    #[test]
+    fn covenant_and_filter_is_unsupported() {
+        // A nontrivial covenant requires the evaluation engine — do not accept it.
+        assert!(!is_supported_covenant(&[0x21, 0x20, 0x20]));
+    }
+
+    #[test]
+    fn covenant_field_eq_is_unsupported() {
+        // FILTER_FIELD_EQ (0x33): constrains the spending transaction's output field.
+        assert!(!is_supported_covenant(&[0x33]));
+    }
+
+    #[test]
+    fn covenant_grpc_borsh_identity_with_trailing_byte_is_unsupported() {
+        // [0x01, 0x20, 0x00] has an extra trailing byte beyond the declared length — not a
+        // recognised safe form.
+        assert!(!is_supported_covenant(&[0x01, 0x20, 0x00]));
+    }
+
+    #[test]
+    fn covenant_unknown_bytes_are_unsupported() {
+        assert!(!is_supported_covenant(&[0x01]));
+        assert!(!is_supported_covenant(&[0xff]));
+        assert!(!is_supported_covenant(&[0x00, 0x00]));
+    }
 }
