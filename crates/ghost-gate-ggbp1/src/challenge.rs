@@ -128,6 +128,19 @@ pub fn decode_challenge(bytes: &[u8]) -> Result<Ggbp1Challenge, ChallengeError> 
     Ok(challenge)
 }
 
+/// The origin binding a GGBP-1 wallet and the Lab compute: `SHA-256("GGBP1/origin" ‖ origin)`,
+/// where `origin` is the exact serialized web origin (`https://host[:port]`, no trailing slash).
+///
+/// A relying server derives this from the request's own `Origin` (or an operator pin) instead of
+/// accepting a caller-chosen value: a challenge bound to another site's origin is exactly what a
+/// relay page needs to get a wallet to sign for Ghost Gate while showing its own origin.
+pub fn origin_hash(origin: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"GGBP1/origin");
+    hasher.update(origin.as_bytes());
+    hasher.finalize().into()
+}
+
 /// The deterministic 16-byte gate identity carried in a GGBP-1 challenge.
 ///
 /// The wallet treats this field as opaque; Ghost Gate derives it from the registered gate id
@@ -233,6 +246,19 @@ mod tests {
         let mut identity = challenge();
         identity.subject_authentication_public_key = RistrettoPublicKey::default();
         assert_eq!(encode_challenge(&identity).unwrap_err(), ChallengeError::IdentitySubjectKey);
+    }
+
+    #[test]
+    fn origin_hash_matches_the_lab_formula_and_the_staging_pin() {
+        // The staging service's GG_GGBP1_ORIGIN_HASH (docs/STAGING_LABS_DEPLOYMENT.md) is this
+        // origin under the Lab's deriveOriginHash formula.
+        let pin = [
+            0xeb, 0x37, 0x89, 0x62, 0xe5, 0xc7, 0x25, 0x17, 0x72, 0x57, 0xca, 0x7e, 0xee, 0xba, 0xa2, 0x41,
+            0x6c, 0x7d, 0x9c, 0xb9, 0x99, 0x45, 0x7a, 0x82, 0x5f, 0x8e, 0x57, 0x89, 0x8c, 0xae, 0x79, 0x32,
+        ];
+        assert_eq!(origin_hash("https://labs-ggbp1.ghostgate.boo"), pin);
+        assert_ne!(origin_hash("https://labs-ggbp1.ghostgate.boo/"), pin);
+        assert_ne!(origin_hash("https://evil.example"), pin);
     }
 
     #[test]

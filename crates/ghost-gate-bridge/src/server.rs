@@ -1804,11 +1804,32 @@ impl<W: WalletChannel, R: crate::credential::ChainReader, X: crate::xtm::XtmChan
             Ok(hash) => hash,
             Err(message) => return Response::error(400, message),
         };
-        if let Some(expected) = self.ggbp1_expected_origin_hash {
-            if origin_hash != expected {
+        // The origin binding is never the caller's choice. A challenge bound to an arbitrary
+        // origin hash is what a relay page needs: it could have a wallet sign, under the relay's
+        // own origin, a proof that this bridge then accepts. The operator pin wins; without one
+        // the hash must be that of the request's own (allowlisted) Origin; a request with
+        // neither cannot obtain a challenge.
+        match (self.ggbp1_expected_origin_hash, request.origin.as_deref()) {
+            (Some(expected), _) => {
+                if origin_hash != expected {
+                    return Response::error(
+                        400,
+                        "GG: GGBP-1 origin hash does not match this bridge's configured origin",
+                    );
+                }
+            }
+            (None, Some(origin)) => {
+                if origin_hash != ghost_gate_ggbp1::origin_hash(origin.trim()) {
+                    return Response::error(
+                        400,
+                        "GG: GGBP-1 origin hash does not match the requesting page's origin",
+                    );
+                }
+            }
+            (None, None) => {
                 return Response::error(
                     400,
-                    "GG: GGBP-1 origin hash does not match this bridge's configured origin",
+                    "GG: a GGBP-1 challenge needs a browser Origin or an operator-configured origin hash",
                 );
             }
         }
@@ -3085,6 +3106,40 @@ mod tests {
             ))
             .await;
         assert_eq!(wrong_gate.status, 404);
+
+        // Without an operator pin, the origin hash must be the requesting page's own origin.
+        bridge.ggbp1_expected_origin_hash = None;
+        let relay_origin = bridge
+            .handle(&post(
+                "/gate/xtm1/ggbp1/challenge",
+                serde_json::json!({
+                    "originHash": hex::encode(ghost_gate_ggbp1::origin_hash("https://relay.example")),
+                    "subjectPublicKey": hex::encode(subject.as_bytes()),
+                }),
+            ))
+            .await;
+        assert_eq!(relay_origin.status, 400, "{}", relay_origin.body);
+        assert!(relay_origin.body.contains("requesting page's origin"), "{}", relay_origin.body);
+        let own_origin = bridge
+            .handle(&post(
+                "/gate/xtm1/ggbp1/challenge",
+                serde_json::json!({
+                    "originHash": hex::encode(ghost_gate_ggbp1::origin_hash("https://vip.example")),
+                    "subjectPublicKey": hex::encode(subject.as_bytes()),
+                }),
+            ))
+            .await;
+        assert_eq!(own_origin.status, 200, "{}", own_origin.body);
+        let mut no_origin = post(
+            "/gate/xtm1/ggbp1/challenge",
+            serde_json::json!({
+                "originHash": hex::encode(ghost_gate_ggbp1::origin_hash("https://relay.example")),
+                "subjectPublicKey": hex::encode(subject.as_bytes()),
+            }),
+        );
+        no_origin.origin = None;
+        assert_eq!(bridge.handle(&no_origin).await.status, 400);
+        bridge.ggbp1_expected_origin_hash = Some([4u8; 32]);
 
         // A non-GGBP-1 route keeps the original application-level body limit even though the
         // HTTP reader can buffer the larger GGBP-1 maximum.

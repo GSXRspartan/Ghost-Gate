@@ -25,14 +25,14 @@ pub use chain::{
     Ggbp1ChainChecker, Ggbp1ChainError, Ggbp1ChainEvidence, Ggbp1ChainEvidenceState, Ggbp1ChainPolicy,
     Ggbp1ChainSnapshot, Ggbp1ChainView, Ggbp1ChainViewError, Ggbp1ChainViewErrorKind,
     Ggbp1CrossCheckedChainView, Ggbp1EvidenceSource, Ggbp1ObservedOutput, Ggbp1OutputEvidence,
-    check_distinct_commitments,
+    check_distinct_commitments, endpoint_is_loopback_ip_literal,
 };
 pub use challenge::{
     CHALLENGE_BYTES, ESMERALDA_GENESIS_HASH, ESMERALDA_NETWORK, MAINNET_NETWORK,
-    decode_challenge, encode_challenge, gate_configuration_version, gate_id_bytes,
+    decode_challenge, encode_challenge, gate_configuration_version, gate_id_bytes, origin_hash,
 };
 pub use server::{
-    GGBP1_OUTPUT_CLAIM_TTL_SECONDS, Ggbp1ChallengeRequest, Ggbp1ChallengeView, Ggbp1GateBinding,
+    GGBP1_CHAIN_CHECK_DEADLINE, GGBP1_OUTPUT_CLAIM_TTL_SECONDS, Ggbp1ChallengeRequest, Ggbp1ChallengeView, Ggbp1GateBinding,
     Ggbp1ServerError, Ggbp1TestServer, Ggbp1TestVerdict,
 };
 pub use v3::{

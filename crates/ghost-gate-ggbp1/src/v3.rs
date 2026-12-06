@@ -879,3 +879,108 @@ impl<'a> WireReader<'a> {
     }
 }
 
+
+/// Audit regression (docs/GGBP1_INDEPENDENT_SECURITY_AUDIT.md, M6): the Bulletproofs+ statement is
+/// checked against the prover's *claimed* aggregate commitment, so the only link between the
+/// minimum-value proof and the listed outputs is the recomputed-sum equality. These tests attack
+/// that link alone, with every signature valid, so removing the equality check makes them fail.
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    fn challenge(threshold_micro_xtm: u64, subject: &RistrettoSecretKey) -> Ggbp1Challenge {
+        Ggbp1Challenge {
+            network: 0x26,
+            genesis_hash: [1u8; 32],
+            origin_hash: [2u8; 32],
+            gate_id: [3u8; 16],
+            gate_configuration_version: 4,
+            subject_id: [5u8; 16],
+            subject_authentication_public_key: RistrettoPublicKey::from_secret_key(subject),
+            threshold_micro_xtm,
+            nonce: [6u8; 32],
+            expires_at_unix_seconds: 1_800_000_000,
+            commitment_generator_fingerprint: expected_commitment_generator_fingerprint(),
+        }
+    }
+
+    /// Signs a proof over `outputs` whose aggregate commitment and BP+ proof are chosen freely by
+    /// the attacker, exactly as an honest prover signs. Only the commitment equality can refuse it.
+    fn forge(
+        challenge: &Ggbp1Challenge,
+        subject: &RistrettoSecretKey,
+        outputs: &[SyntheticOutputWitness],
+        aggregate_commitment: PedersenCommitment,
+        aggregate_minimum_proof: Vec<u8>,
+    ) -> Ggbp1Proof {
+        let public = outputs.iter().map(|o| o.public.clone()).collect::<Vec<_>>();
+        let record = canonical_output_transcript(challenge, &public).unwrap();
+        let signing = proof_bound_transcript(&record, &aggregate_minimum_proof);
+        let authority_signatures = outputs
+            .iter()
+            .enumerate()
+            .map(|(index, output)| {
+                let message = authority_signature_message(&signing, index).unwrap();
+                let mut rng = hedged_signing_rng(&output.script_secret_key, b"authority", &message).unwrap();
+                Ggbp1AuthoritySignature::sign(&output.script_secret_key, &message, &mut rng).unwrap()
+            })
+            .collect();
+        let subject_message = subject_signature_message(&signing);
+        let mut rng = hedged_signing_rng(subject, b"subject", &subject_message).unwrap();
+        Ggbp1Proof {
+            outputs: public,
+            authority_signatures,
+            subject_signature: Ggbp1SubjectSignature::sign(subject, &subject_message, &mut rng).unwrap(),
+            aggregate_commitment,
+            aggregate_minimum_proof,
+        }
+    }
+
+    fn minimum_proof(mask: &RistrettoSecretKey, value: u64, minimum: u64) -> (PedersenCommitment, Vec<u8>) {
+        let factory = ExtendedPedersenCommitmentFactory::default();
+        let commitment = factory.commit_value(mask, value);
+        let service = BulletproofsPlusService::init(64, 1, factory).unwrap();
+        let mask = RistrettoExtendedMask::assign(ExtensionDegree::DefaultPedersen, vec![mask.clone()]).unwrap();
+        let proof = service
+            .construct_extended_proof(vec![RistrettoExtendedWitness::new(mask, value, minimum)], None)
+            .unwrap();
+        (commitment, proof)
+    }
+
+    #[test]
+    fn a_detached_aggregate_commitment_cannot_lift_a_tiny_holding_over_the_threshold() {
+        let threshold = 1_000_000u64;
+        let subject = RistrettoSecretKey::from(11u64);
+        let challenge = challenge(threshold, &subject);
+        // The attacker really holds one output worth 1 micro-tXTM.
+        let dust = SyntheticOutputWitness::new([9u8; 32], 1, RistrettoSecretKey::from(21u64), RistrettoSecretKey::from(31u64));
+        // ...and claims an unrelated aggregate it can open at exactly the threshold.
+        let (fake_aggregate, fake_proof) = minimum_proof(&RistrettoSecretKey::from(99u64), threshold, threshold);
+        let forged = forge(&challenge, &subject, &[dust.clone()], fake_aggregate, fake_proof);
+        assert_eq!(verify_synthetic(&challenge, &forged).unwrap_err(), Ggbp1Error::AggregateCommitmentMismatch);
+
+        // Control: the same machinery with the honest aggregate verifies, so the refusal above
+        // is the equality check and nothing else.
+        let honest = prove_synthetic(&challenge, &SyntheticSubjectWitness::new(subject.clone()), &[
+            SyntheticOutputWitness::new([9u8; 32], threshold, RistrettoSecretKey::from(21u64), RistrettoSecretKey::from(31u64)),
+        ])
+        .unwrap();
+        verify_synthetic(&challenge, &honest).unwrap();
+    }
+
+    #[test]
+    fn a_detached_aggregate_survives_the_wire_and_is_still_refused() {
+        let threshold = 5_000u64;
+        let subject = RistrettoSecretKey::from(12u64);
+        let challenge = challenge(threshold, &subject);
+        let outputs = [
+            SyntheticOutputWitness::new([1u8; 32], 10, RistrettoSecretKey::from(22u64), RistrettoSecretKey::from(32u64)),
+            SyntheticOutputWitness::new([2u8; 32], 20, RistrettoSecretKey::from(23u64), RistrettoSecretKey::from(33u64)),
+        ];
+        let (fake_aggregate, fake_proof) = minimum_proof(&RistrettoSecretKey::from(77u64), threshold * 3, threshold);
+        let forged = forge(&challenge, &subject, &outputs, fake_aggregate, fake_proof);
+        let bytes = Ggbp1WireProof { challenge: challenge.clone(), proof: forged }.to_bytes().unwrap();
+        let parsed = Ggbp1WireProof::from_bytes(&bytes).unwrap();
+        assert_eq!(verify_synthetic(&parsed.challenge, &parsed.proof).unwrap_err(), Ggbp1Error::AggregateCommitmentMismatch);
+    }
+}

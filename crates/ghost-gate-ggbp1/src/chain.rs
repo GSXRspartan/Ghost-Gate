@@ -116,18 +116,17 @@ impl Ggbp1ChainEvidenceState {
         }
     }
 
-    /// States in which the proved outputs were not shown to be absent, spent, or different.
+    /// States in which a chain view actually observed every proved output, present and unspent.
     /// Only these record an output claim; none of them is an authorization.
+    ///
+    /// A claim exists to stop a second subject reusing an output that backed a positive-shaped
+    /// verdict. States where no chain view saw the outputs (no view configured, unavailable,
+    /// inconsistent, stale) never back access, and their outputs may be fabricated: the
+    /// cryptography is satisfiable for any commitment the prover invents. Recording those would
+    /// let anyone fill the bounded claim table with invented commitments and so refuse every
+    /// later genuine proof for the whole claim window.
     pub fn may_record_output_claim(self) -> bool {
-        matches!(
-            self,
-            Self::CryptographyValidChainUnverified
-                | Self::ChainEvidenceUnavailable
-                | Self::ChainEvidenceInconsistent
-                | Self::ChainEvidenceStale
-                | Self::ChainStateReportedUntrusted
-                | Self::ChainStateVerified
-        )
+        matches!(self, Self::ChainStateReportedUntrusted | Self::ChainStateVerified)
     }
 }
 
@@ -482,6 +481,56 @@ pub struct Ggbp1ChainEvidence {
     pub outputs: Vec<Ggbp1OutputEvidence>,
 }
 
+/// True only for an `http://` or `https://` endpoint whose host is a literal loopback IP address
+/// (`127.0.0.0/8` or `::1`), with an optional port and nothing else.
+///
+/// This is the precondition a chain-view adapter must meet before it may even consider labelling
+/// itself [`Ggbp1EvidenceSource::OperatorPinnedAuthenticatedBaseNode`]. It is deliberately
+/// stricter than a URI parser:
+///
+/// * Host names, `localhost` included, are refused. A name is resolved by the system resolver
+///   at connect time (hosts file, DNS, `*.localhost` handling differs between resolvers), so a
+///   string check on the name says nothing about where the connection goes.
+/// * `@` (userinfo), `%` (zone ids, percent-encoding), `\`, query, fragment and any path other
+///   than `/` are refused, so the authority this function reads is byte-for-byte the authority
+///   the transport connects to. `http://localhost:1@remote.example:443` is not loopback.
+///
+/// Passing this check is NOT authentication. A loopback port can be a forward to any remote
+/// host, and a node's `Identify()` answer is an unsigned self-report. Loopback plus an identity
+/// match is an operator deployment attestation ("this port is my own self-validating node"),
+/// never independently verified consensus state.
+pub fn endpoint_is_loopback_ip_literal(endpoint: &str) -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let lower = endpoint.trim().to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("http://").or_else(|| lower.strip_prefix("https://")) else {
+        return false;
+    };
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty()
+        || !authority
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || matches!(b, b'.' | b':' | b'[' | b']'))
+    {
+        return false;
+    }
+    let valid_port = |port: &str| !port.is_empty() && port.len() <= 5 && port.parse::<u16>().is_ok_and(|p| p != 0);
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, after)) = bracketed.split_once(']') else {
+            return false;
+        };
+        let port_ok = match after {
+            "" => true,
+            _ => after.strip_prefix(':').is_some_and(valid_port),
+        };
+        return port_ok && host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    let (host, port_ok) = match authority.split_once(':') {
+        Some((host, port)) => (host, valid_port(port)),
+        None => (authority, true),
+    };
+    port_ok && host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Refuses a proof that lists one commitment under two output hashes. The vendored verifier only
 /// requires distinct hashes, so without this a single real output could be counted twice toward
 /// the aggregate minimum. On chain, the UTXO tree is keyed by commitment, so two live outputs can
@@ -554,7 +603,19 @@ impl Ggbp1ChainChecker {
                 .output(expected)
                 .await?
                 .ok_or(Ggbp1ChainError::OutputNotFound)?;
-            self.check_output(&snapshot, expected, &observed)?;
+            if let Err(error) = self.check_output(&snapshot, expected, &observed) {
+                // A block that lands between the tip snapshot and the output lookup makes the
+                // view's confirmation count one higher than the snapshot predicts. That is a
+                // moving chain, not a mismatched output: report it as such rather than as
+                // OUTPUT_MISMATCH, which a caller may treat as evidence of a forged proof.
+                if matches!(error, Ggbp1ChainError::ContradictoryConfirmations) {
+                    let now = view.snapshot().await?;
+                    if now.tip_height != snapshot.tip_height || now.tip_hash != snapshot.tip_hash {
+                        return Err(Ggbp1ChainError::ChainChangedDuringVerification);
+                    }
+                }
+                return Err(error);
+            }
             // Do not rely on the view's own best-chain flag alone: the block it says mined the
             // output must be the best-chain header at that height. An output from another fork
             // fails here even if the view mislabels it.

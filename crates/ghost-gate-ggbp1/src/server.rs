@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 
 use crate::chain::{
     Ggbp1ChainChecker, Ggbp1ChainError, Ggbp1ChainEvidence, Ggbp1ChainEvidenceState, Ggbp1ChainPolicy,
-    Ggbp1ChainView, Ggbp1EvidenceSource, check_distinct_commitments,
+    Ggbp1ChainView, Ggbp1ChainViewError, Ggbp1EvidenceSource, check_distinct_commitments,
 };
 use crate::challenge::{CHALLENGE_BYTES, ChallengeError, encode_challenge};
 use crate::v3::{
@@ -31,6 +31,8 @@ const MAX_CONCURRENT_VERIFICATIONS: usize = 2;
 const MAX_OUTPUT_CLAIMS: usize = 4096;
 /// How long a proved output stays bound to the subject that proved it.
 pub const GGBP1_OUTPUT_CLAIM_TTL_SECONDS: u64 = 24 * 60 * 60;
+/// The longest one proof's chain-evidence collection may take, across every remote call.
+pub const GGBP1_CHAIN_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 const MAX_RESPONSE_BYTES: usize = 6 + 1 + CHALLENGE_BYTES + 1
     + crate::v3::GGBP1_MAX_OUTPUTS
         * (32 + 32 + crate::v3::GGBP1_STANDARD_SCRIPT_BYTES + 32 + 64)
@@ -286,7 +288,16 @@ impl Ggbp1TestServer {
         };
         let bytes = encode_challenge(&challenge)?;
         let mut state = self.state.lock().await;
-        state.challenges.retain(|_, entry| entry.lifecycle != ChallengeLifecycle::Redeemed);
+        // Drop redeemed challenges and active ones past their expiry. Expired challenges are
+        // useless (a response to one is refused) but, kept, they would fill the table: an
+        // unanswered challenge is never submitted, so without this a burst of MAX_CHALLENGES
+        // unanswered requests refuses every later caller until the process restarts. A
+        // challenge being redeemed right now is always kept so its lifecycle stays single-use.
+        state.challenges.retain(|_, entry| match entry.lifecycle {
+            ChallengeLifecycle::Redeeming => true,
+            ChallengeLifecycle::Active => now_unix_seconds < entry.challenge.expires_at_unix_seconds,
+            ChallengeLifecycle::Redeemed => false,
+        });
         if state.challenges.len() >= MAX_CHALLENGES {
             return Err(Ggbp1ServerError::ChallengeCapacity);
         }
@@ -371,10 +382,21 @@ impl Ggbp1TestServer {
             None => (Ggbp1ChainEvidenceState::CryptographyValidChainUnverified, None, None),
             Some(view) => {
                 let checker = Ggbp1ChainChecker::new(self.network, self.genesis_hash, self.policy.clone());
-                match checker
-                    .checked_outputs(view.as_ref(), &wire.proof.outputs, now_unix_seconds)
-                    .await
-                {
+                // One deadline for the whole evidence collection. Each remote call has its own
+                // timeout, but a slow or hostile node can answer every call just inside it and
+                // keep streaming; the bridge serves requests one at a time, so an unbounded
+                // check would stall every route. Running out of time is "unavailable".
+                let checked = tokio::time::timeout(
+                    GGBP1_CHAIN_CHECK_DEADLINE,
+                    checker.checked_outputs(view.as_ref(), &wire.proof.outputs, now_unix_seconds),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Ggbp1ChainError::View(Ggbp1ChainViewError::unavailable(
+                        "chain evidence collection exceeded its deadline",
+                    )))
+                });
+                match checked {
                     Ok(evidence) => (checker.positive_state(&evidence), Some(evidence), None),
                     Err(error) => (error.evidence_state(), None, Some(error)),
                 }

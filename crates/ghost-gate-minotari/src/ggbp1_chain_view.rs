@@ -6,9 +6,16 @@
 //! `output_mr` commitment root. The node's report cannot be independently verified without
 //! trusting the node. The two evidence sources this adapter may emit are:
 //!
-//! * `OperatorPinnedAuthenticatedBaseNode` — the endpoint is a loopback address AND the node's
-//!   `Identify()` response matches the configured `expected_peer_key`. The chain checker accepts
-//!   this source for a positive `CHAIN_STATE_VERIFIED` verdict under the production policy.
+//! * `OperatorPinnedAuthenticatedBaseNode` — the endpoint is a literal loopback IP address
+//!   (see [`ghost_gate_ggbp1::endpoint_is_loopback_ip_literal`]; host names, `localhost`
+//!   included, and URIs with userinfo never qualify) AND the node's `Identify()` response matches
+//!   the configured `expected_peer_key`. The chain checker accepts this source for a positive
+//!   `CHAIN_STATE_VERIFIED` verdict under the production policy.
+//!
+//!   This label is an **operator deployment attestation, not authentication**. `Identify()` is an
+//!   unsigned self-report that any node or proxy can echo, and a loopback port can forward to any
+//!   remote host. The label is only as true as the operator's statement that the loopback port is
+//!   their own node, which validated Esmeralda from genesis. No shipped binary configures a pin.
 //! * `UntrustedBaseNodeRpc` — any other configuration. The chain checker caps this at
 //!   `CHAIN_STATE_REPORTED_UNTRUSTED`; a positive verdict requires the first source.
 //!
@@ -51,6 +58,8 @@ use tokio::{sync::Mutex, time::timeout};
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum blocks the SearchUtxos stream will consume before giving up.
 const STREAM_CAP_BLOCKS: usize = 200;
+/// Maximum FetchMatchingUtxos messages for a one-hash query. An honest node sends at most one.
+const STREAM_CAP_MATCHING_UTXOS: usize = 4;
 
 /// Optional operator pin for the loopback + identity check.
 pub struct OperatorPinConfig {
@@ -294,7 +303,7 @@ async fn detect_source(
     let Some(pin) = pin else {
         return Ok(Ggbp1EvidenceSource::UntrustedBaseNodeRpc);
     };
-    if !is_loopback_endpoint(endpoint) {
+    if !ghost_gate_ggbp1::endpoint_is_loopback_ip_literal(endpoint) {
         return Ok(Ggbp1EvidenceSource::UntrustedBaseNodeRpc);
     }
 
@@ -391,6 +400,7 @@ async fn check_utxo_unspent(
     .map_err(|e| Ggbp1ChainViewError::unavailable(format!("fetch_matching_utxos: {e}")))?
     .into_inner();
 
+    let mut messages = 0usize;
     loop {
         let msg = timeout(RPC_TIMEOUT, stream.message())
             .await
@@ -399,6 +409,12 @@ async fn check_utxo_unspent(
                 Ggbp1ChainViewError::unavailable(format!("fetch_matching_utxos stream: {e}"))
             })?;
         let Some(resp) = msg else { break };
+        messages += 1;
+        if messages > STREAM_CAP_MATCHING_UTXOS {
+            return Err(Ggbp1ChainViewError::malformed(
+                "fetch_matching_utxos stream exceeded its cap for a one-hash query",
+            ));
+        }
         if let Some(output) = resp.output {
             if output.hash.as_slice() == output_hash {
                 return Ok(true);
@@ -417,23 +433,6 @@ fn push_pubkey_key(script: &[u8]) -> Result<RistrettoPublicKey, Ggbp1ChainViewEr
     }
     RistrettoPublicKey::from_canonical_bytes(&script[1..])
         .map_err(|_| Ggbp1ChainViewError::malformed("PushPubKey script contains invalid key bytes"))
-}
-
-/// True when the endpoint's host is a loopback address (127.0.0.1, [::1], localhost, *.localhost).
-fn is_loopback_endpoint(endpoint: &str) -> bool {
-    let lower = endpoint.to_lowercase();
-    let after_scheme = lower
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    let host = after_scheme
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .rsplit_once(':')
-        .map_or(after_scheme.split('/').next().unwrap_or(""), |(h, _)| h)
-        .trim_matches('[')
-        .trim_matches(']');
-    matches!(host, "127.0.0.1" | "::1" | "localhost") || host.ends_with(".localhost")
 }
 
 fn array_32(bytes: &[u8], field: &str) -> Result<[u8; 32], Ggbp1ChainViewError> {
