@@ -301,6 +301,72 @@ async fn threshold_escalation_after_a_policy_change_is_refused() {
     assert!(!verdict.authorized);
 }
 
+// ─── M1: the gate-id and threshold clauses of the gate binding, each in isolation ──────────
+//
+// The submit-time gate binding compares three fields (gate id, configuration version, threshold)
+// in one `||` expression. Every existing test that reaches GateMismatch changes the gate id
+// together with the version (a cross-gate proof via `binding_for`/`OTHER_GATE_ID`) or raises the
+// threshold with `binding_for`, which recomputes the version — so the version clause fires first
+// and masks the other two. Audit mutation M1 showed the gate-id clause alone had no isolating
+// test. These two tests hold every binding field at the issued gate's value except the one under
+// test, so exactly one clause can refuse the submission; deleting that clause makes the
+// submission wrongly succeed. The refusal is checked before the challenge is reserved, so the
+// honest binding afterwards still verifies.
+
+/// Gate-id clause in isolation: same configuration version and threshold as the issued challenge,
+/// a different gate id. Only the gate-id comparison can refuse it (audit M1).
+#[tokio::test]
+async fn the_gate_id_binding_is_enforced_independently_of_version_and_threshold() {
+    let server = authenticated_server(ScriptedChain::honest(OPERATOR));
+    let mut rng = rand::rng();
+    let issued = server.issue_challenge(request(), NOW, &mut rng).await.unwrap();
+    let response = proof_response(issued.challenge);
+    let mismatched_gate = ghost_gate_ggbp1::Ggbp1GateBinding {
+        gate_id: ghost_gate_ggbp1::gate_id_bytes(OTHER_GATE_ID),
+        gate_configuration_version: ghost_gate_ggbp1::gate_configuration_version(
+            GATE_ID,
+            THRESHOLD,
+            ESMERALDA_NETWORK,
+        ),
+        threshold_micro_xtm: THRESHOLD,
+    };
+    assert!(matches!(
+        server.submit_response(&response, &mismatched_gate, NOW + 1).await.unwrap_err(),
+        Ggbp1ServerError::GateMismatch
+    ));
+    let verdict = server.submit_response(&response, &binding(), NOW + 1).await.unwrap();
+    assert_eq!(verdict.evidence_state, State::ChainStateVerified);
+    assert!(!verdict.authorized);
+}
+
+/// Threshold clause in isolation: same gate id and configuration version as the issued challenge,
+/// a raised threshold. `binding_for` would recompute the version from the threshold and trip the
+/// version clause first; holding the version constant leaves only the threshold comparison able to
+/// refuse it.
+#[tokio::test]
+async fn the_threshold_binding_is_enforced_independently_of_gate_id_and_version() {
+    let server = authenticated_server(ScriptedChain::honest(OPERATOR));
+    let mut rng = rand::rng();
+    let issued = server.issue_challenge(request(), NOW, &mut rng).await.unwrap();
+    let response = proof_response(issued.challenge);
+    let raised_threshold = ghost_gate_ggbp1::Ggbp1GateBinding {
+        gate_id: ghost_gate_ggbp1::gate_id_bytes(GATE_ID),
+        gate_configuration_version: ghost_gate_ggbp1::gate_configuration_version(
+            GATE_ID,
+            THRESHOLD,
+            ESMERALDA_NETWORK,
+        ),
+        threshold_micro_xtm: THRESHOLD * 2,
+    };
+    assert!(matches!(
+        server.submit_response(&response, &raised_threshold, NOW + 1).await.unwrap_err(),
+        Ggbp1ServerError::GateMismatch
+    ));
+    let verdict = server.submit_response(&response, &binding(), NOW + 1).await.unwrap();
+    assert_eq!(verdict.evidence_state, State::ChainStateVerified);
+    assert!(!verdict.authorized);
+}
+
 /// A malicious remote node that fabricates every answer (unspent, best chain, confirmed) about
 /// outputs it was asked for still cannot lift an untrusted-source server above
 /// CHAIN_STATE_REPORTED_UNTRUSTED, and a forged source label cannot be adopted by it either.
