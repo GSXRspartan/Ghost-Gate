@@ -349,6 +349,16 @@ impl Ggbp1ChainPolicy {
         }
     }
 
+    /// Test-only policy that accepts `SyntheticFixture` as a chain source.
+    ///
+    /// **Not for production use.** Production code must use one of the `esmeralda_*` constructors
+    /// above, all of which have `permit_synthetic_fixtures: false`. This constructor cannot be
+    /// called from non-test code without also implementing a view that self-reports as
+    /// `SyntheticFixture` — which the chain checker rejects in production via the runtime guard at
+    /// `Ggbp1ChainChecker::checked_snapshot`. The runtime guard is the enforcement mechanism;
+    /// integration-test crates need this symbol to be visible in both `#[test]` and `tests/`
+    /// contexts, so a compile-time `#[cfg(test)]` gate cannot be used here.
+    #[doc(hidden)]
     pub fn synthetic_test_fixture() -> Self {
         Self {
             minimum_confirmations: 2,

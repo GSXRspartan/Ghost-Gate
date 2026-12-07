@@ -45,6 +45,7 @@ pub mod access;
 pub mod authorization_coordinator;
 pub mod bot_admission;
 pub mod bot_session_interface;
+pub mod revalidation;
 
 pub mod credential;
 pub mod gate_registry;

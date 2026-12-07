@@ -33,6 +33,12 @@ const MAX_OUTPUT_CLAIMS: usize = 4096;
 pub const GGBP1_OUTPUT_CLAIM_TTL_SECONDS: u64 = 24 * 60 * 60;
 /// The longest one proof's chain-evidence collection may take, across every remote call.
 pub const GGBP1_CHAIN_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+/// Minimum number of confirmations an output must have before its proof can record a claim.
+/// Belt-and-suspenders against borrowed-coin attacks: an output must be at least this many
+/// blocks deep before we bind a claim to it. The chain policy's `minimum_confirmations` (5 for
+/// finality) is a separate gate that fires first; this 100-block floor prevents a prover from
+/// borrowing coins for a single block, proving ownership, then returning them.
+pub const GGBP1_MIN_OUTPUT_AGE_BLOCKS: u64 = 100;
 const MAX_RESPONSE_BYTES: usize = 6 + 1 + CHALLENGE_BYTES + 1
     + crate::v3::GGBP1_MAX_OUTPUTS
         * (32 + 32 + crate::v3::GGBP1_STANDARD_SCRIPT_BYTES + 32 + 64)
@@ -97,6 +103,12 @@ pub struct Ggbp1TestVerdict {
     /// SHA-256 over the issued challenge, the response, the policy, the evidence and the state.
     /// Two verdicts share a digest only if they rest on the same proof and the same evidence.
     pub binding_digest: [u8; 32],
+    /// The subject (wallet) authentication public key from the signed challenge. Used by the
+    /// bridge-layer Telegram binding to verify that the proof came from the expected wallet.
+    pub subject_key: [u8; 32],
+    /// The origin hash from the signed challenge. Used by the bridge-layer Telegram binding to
+    /// verify that the proof was bound to the expected relying origin.
+    pub origin_hash: [u8; 32],
 }
 
 #[derive(Debug, Error)]
@@ -161,6 +173,64 @@ struct OutputClaim {
     expires_at_unix_seconds: u64,
 }
 
+/// Pluggable claim storage. The in-memory default is used in tests and the non-authorizing Lab.
+/// A bridge that needs durability across restarts injects a SQLite-backed implementation.
+/// All operations are synchronous and taken under the `ServerState` mutex.
+pub trait OutputClaimStore: Send + Sync {
+    /// Attempt to claim `commitments` for `subject_key`. Returns `Err(OutputClaimedByAnotherSubject)`
+    /// if any commitment is already claimed by a different subject within the claim window, or
+    /// `Err(ClaimCapacity)` if the store is full. The check and insert are atomic within the lock.
+    fn try_claim(
+        &mut self,
+        commitments: &[[u8; 32]],
+        subject_key: [u8; 32],
+        now_unix_seconds: u64,
+    ) -> Result<(), Ggbp1ServerError>;
+
+    /// True if any live (non-expired) claim exists for `commitment` with a different subject key.
+    fn is_claimed_by_another(&self, commitment: &[u8; 32], subject_key: [u8; 32], now_unix_seconds: u64) -> bool;
+}
+
+/// In-memory claim store. Lost on process restart; sufficient for the non-authorizing Lab.
+pub struct MemoryOutputClaimStore {
+    claims: BTreeMap<[u8; 32], OutputClaim>,
+}
+
+impl Default for MemoryOutputClaimStore {
+    fn default() -> Self { Self { claims: BTreeMap::new() } }
+}
+
+impl OutputClaimStore for MemoryOutputClaimStore {
+    fn try_claim(
+        &mut self,
+        commitments: &[[u8; 32]],
+        subject_key: [u8; 32],
+        now_unix_seconds: u64,
+    ) -> Result<(), Ggbp1ServerError> {
+        self.claims.retain(|_, claim| claim.expires_at_unix_seconds > now_unix_seconds);
+        if commitments.iter().any(|c| {
+            self.claims.get(c).is_some_and(|claim| claim.subject_key != subject_key)
+        }) {
+            return Err(Ggbp1ServerError::OutputClaimedByAnotherSubject);
+        }
+        let new_claims = commitments.iter()
+            .filter(|c| !self.claims.contains_key(*c)).count();
+        if self.claims.len() + new_claims > MAX_OUTPUT_CLAIMS {
+            return Err(Ggbp1ServerError::ClaimCapacity);
+        }
+        let expires_at = now_unix_seconds.saturating_add(GGBP1_OUTPUT_CLAIM_TTL_SECONDS);
+        for c in commitments {
+            self.claims.insert(*c, OutputClaim { subject_key, expires_at_unix_seconds: expires_at });
+        }
+        Ok(())
+    }
+
+    fn is_claimed_by_another(&self, commitment: &[u8; 32], subject_key: [u8; 32], now_unix_seconds: u64) -> bool {
+        self.claims.get(commitment)
+            .is_some_and(|c| c.subject_key != subject_key && c.expires_at_unix_seconds > now_unix_seconds)
+    }
+}
+
 #[derive(Default)]
 struct ServerState {
     challenges: BTreeMap<[u8; 32], ChallengeEntry>,
@@ -180,16 +250,27 @@ pub struct Ggbp1TestServer {
     /// responses could still queue expensive proof checks. Two is enough for a single local
     /// browser while keeping CPU use bounded.
     verify_permits: Arc<tokio::sync::Semaphore>,
+    /// Minimum confirmations an output must have before its claim is recorded. 0 disables
+    /// the check (test-only constructors use 0 so low-confirmation fixtures still exercise
+    /// claim logic). Production constructors use `GGBP1_MIN_OUTPUT_AGE_BLOCKS`.
+    min_output_age_blocks: u64,
 }
 
 impl Ggbp1TestServer {
     /// A server whose chain view is an operator-pinned authenticated source.
+    ///
+    /// This is the only constructor that enforces the 100-block minimum output age guard.
+    /// The guard prevents borrowed-coin attacks: an output must be at least `GGBP1_MIN_OUTPUT_AGE_BLOCKS`
+    /// confirmations deep before its claim is recorded. Diagnostic and test servers do not need
+    /// this guard because they never issue authorizations.
     pub fn new_authenticated(
         network: u8,
         genesis_hash: [u8; 32],
         chain: Arc<dyn Ggbp1ChainView>,
     ) -> Self {
-        Self::new(network, genesis_hash, Ggbp1ChainPolicy::esmeralda_authenticated_node(), Some(chain))
+        let mut server = Self::new(network, genesis_hash, Ggbp1ChainPolicy::esmeralda_authenticated_node(), Some(chain));
+        server.min_output_age_blocks = GGBP1_MIN_OUTPUT_AGE_BLOCKS;
+        server
     }
 
     /// A server whose chain view is the plain diagnostic base-node RPC. It can never produce a
@@ -219,6 +300,8 @@ impl Ggbp1TestServer {
     }
 
     /// Test-only constructor. A shipped bridge must use one of the constructors above.
+    /// The minimum output age guard is disabled (0) for the same reason as the diagnostic
+    /// constructors: test code uses low-confirmation fixtures.
     pub fn new_for_tests(
         network: u8,
         genesis_hash: [u8; 32],
@@ -241,6 +324,7 @@ impl Ggbp1TestServer {
             chain,
             state: Mutex::new(ServerState::default()),
             verify_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFICATIONS)),
+            min_output_age_blocks: 0,
         }
     }
 
@@ -410,12 +494,23 @@ impl Ggbp1TestServer {
             .iter()
             .map(|output| to_array(output.commitment.as_bytes()))
             .collect::<Vec<_>>();
+        // Guard against borrowed-coin attacks: every proved output must be at least
+        // `self.min_output_age_blocks` deep before we record a claim for it. The chain policy's
+        // `minimum_confirmations` checks finality depth (5 blocks); this floor is an independent
+        // server-layer guard applied at claim-recording time. It is 0 in test servers so that
+        // low-confirmation synthetic fixtures can still exercise the claim path.
+        let min_age = self.min_output_age_blocks;
+        let outputs_old_enough = min_age == 0
+            || chain
+                .as_ref()
+                .map(|evidence| evidence.outputs.iter().all(|o| o.confirmations >= min_age))
+                .unwrap_or(true); // no chain evidence → claim recording already blocked by state
         {
             let mut state = self.state.lock().await;
             if let Some(entry) = state.challenges.get_mut(&nonce) {
                 entry.lifecycle = ChallengeLifecycle::Redeemed;
             }
-            if evidence_state.may_record_output_claim() {
+            if evidence_state.may_record_output_claim() && outputs_old_enough {
                 state.claim_outputs(&commitments, subject_key, now_unix_seconds)?;
             }
         }
@@ -445,6 +540,8 @@ impl Ggbp1TestServer {
             chain_refusal,
             checked_at_unix_seconds: now_unix_seconds,
             binding_digest,
+            subject_key: to_array(wire.challenge.subject_authentication_public_key.as_bytes()),
+            origin_hash: wire.challenge.origin_hash,
         })
     }
 

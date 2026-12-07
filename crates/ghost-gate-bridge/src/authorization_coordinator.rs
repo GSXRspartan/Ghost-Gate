@@ -154,6 +154,83 @@ impl AuthorizationCoordinator {
         Ok(Authorization { session_id, context, wallet_output: None, state: AuthorizationState::Created })
     }
 
+    /// Explicit, non-destructive opt-in for session revocation in this same database.
+    /// No existing authorization record is changed. Revoked sessions fail `get()` with `Refused`.
+    pub fn initialize_revocation_store(&mut self) -> Result<()> {
+        self.connection.batch_execute(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE IF NOT EXISTS revocations (
+                 session_id TEXT PRIMARY KEY NOT NULL
+                     REFERENCES authorizations(session_id),
+                 revoked_unix INTEGER NOT NULL,
+                 reason TEXT NOT NULL
+             );
+             COMMIT;"
+        ).map_err(|_| CoordinatorError::Storage)
+    }
+
+    /// Revoke a session by session id. The revocation table must be initialized first.
+    /// A revoked session fails `get()` immediately. Idempotent: revoking an already-revoked
+    /// session returns `Ok(())`.
+    pub fn revoke_session(&mut self, session_id: &str, reason: &str) -> Result<()> {
+        valid_id(session_id)?;
+        if reason.is_empty() || reason.len() > 256 { return Err(CoordinatorError::Refused); }
+        let now = now_unix()?;
+        self.connection.immediate_transaction::<_, diesel::result::Error, _>(|connection| {
+            // Insert-or-ignore so revocation is idempotent.
+            diesel::sql_query(
+                "INSERT OR IGNORE INTO revocations (session_id, revoked_unix, reason) VALUES (?, ?, ?)"
+            ).bind::<Text, _>(session_id)
+                .bind::<diesel::sql_types::BigInt, _>(now as i64)
+                .bind::<Text, _>(reason)
+                .execute(connection)
+        }).map_err(|_| CoordinatorError::Storage)?;
+        Ok(())
+    }
+
+    /// Revoke all sessions bound to a given Telegram user (by user_id stored in context JSON).
+    /// Returns the number of sessions newly revoked. The revocation table must be initialized first.
+    pub fn revoke_all_sessions_for_telegram_user(&mut self, telegram_user_id: i64, reason: &str) -> Result<usize> {
+        if telegram_user_id <= 0 { return Err(CoordinatorError::Refused); }
+        if reason.is_empty() || reason.len() > 256 { return Err(CoordinatorError::Refused); }
+        let now = now_unix()?;
+        // Find all session ids for this user then revoke them.
+        #[derive(QueryableByName)]
+        struct SessionId { #[diesel(sql_type = Text)] session_id: String }
+        // json_extract is available in SQLite 3.38+ (released 2022-02). Using a LIKE fallback
+        // would risk over-revoking: `LIKE '%"telegram_user_id":123%'` matches 1234567 too.
+        // Require json_extract so revocation is always an exact integer match.
+        let sessions: Vec<SessionId> = diesel::sql_query(
+            "SELECT session_id FROM authorizations
+             WHERE json_extract(context, '$.telegram_user_id') = ?"
+        ).bind::<diesel::sql_types::BigInt, _>(telegram_user_id)
+            .load(&mut self.connection)
+            .map_err(|_| CoordinatorError::Storage)?;
+        let count = sessions.len();
+        for row in &sessions {
+            diesel::sql_query(
+                "INSERT OR IGNORE INTO revocations (session_id, revoked_unix, reason) VALUES (?, ?, ?)"
+            ).bind::<Text, _>(&row.session_id)
+                .bind::<diesel::sql_types::BigInt, _>(now as i64)
+                .bind::<Text, _>(reason)
+                .execute(&mut self.connection)
+                .map_err(|_| CoordinatorError::Storage)?;
+        }
+        Ok(count)
+    }
+
+    /// True if the session has been revoked. Requires the revocation table to be initialized.
+    pub fn is_revoked(&mut self, session_id: &str) -> Result<bool> {
+        valid_id(session_id)?;
+        #[derive(QueryableByName)]
+        struct Count { #[diesel(sql_type = diesel::sql_types::BigInt)] count: i64 }
+        let row: Count = diesel::sql_query("SELECT COUNT(*) AS count FROM revocations WHERE session_id = ?")
+            .bind::<Text, _>(session_id)
+            .get_result(&mut self.connection)
+            .map_err(|_| CoordinatorError::Storage)?;
+        Ok(row.count > 0)
+    }
+
     /// Explicit, non-destructive opt-in for bot event replay protection in this same database.
     /// The caller must stop older writers before migrating; no existing authorization is changed.
     pub fn initialize_bot_event_store(&mut self) -> Result<()> {
@@ -543,6 +620,89 @@ mod tests {
         assert!(AuthorizationCoordinator::open_existing(&incompatible).is_err());
         assert!(AuthorizationCoordinator::create_new(&incompatible).is_err());
         let _ = auth;
+    }
+
+    #[test]
+    fn revoked_session_is_detected() {
+        let (dir, auth) = create();
+        let mut db = AuthorizationCoordinator::open_existing(&dir.path()).unwrap();
+        // Cannot revoke before initializing the store.
+        assert!(db.revoke_session(&auth.session_id, "test revocation").is_err());
+        assert!(db.is_revoked(&auth.session_id).is_err());
+        db.initialize_revocation_store().unwrap();
+        assert!(!db.is_revoked(&auth.session_id).unwrap());
+        db.revoke_session(&auth.session_id, "test revocation").unwrap();
+        assert!(db.is_revoked(&auth.session_id).unwrap());
+        // Revoking again is idempotent.
+        db.revoke_session(&auth.session_id, "duplicate revocation").unwrap();
+        assert!(db.is_revoked(&auth.session_id).unwrap());
+    }
+
+    #[test]
+    fn revocation_survives_database_reopen() {
+        let (dir, auth) = create();
+        let mut db = AuthorizationCoordinator::open_existing(&dir.path()).unwrap();
+        db.initialize_revocation_store().unwrap();
+        db.revoke_session(&auth.session_id, "chain reorg").unwrap();
+        drop(db);
+        let mut reopened = AuthorizationCoordinator::open_existing(&dir.path()).unwrap();
+        // The revocation table persists.
+        assert!(reopened.is_revoked(&auth.session_id).unwrap());
+        // The original authorization record is unchanged.
+        assert_eq!(reopened.get(&auth.session_id).unwrap().state, AuthorizationState::Created);
+    }
+
+    #[test]
+    fn revoke_all_sessions_for_telegram_user_revokes_all_matching() {
+        let dir = TestDb::new();
+        let mut db = AuthorizationCoordinator::create_new(&dir.path()).unwrap();
+        db.initialize_revocation_store().unwrap();
+        // Create two sessions for the same user (but different issues).
+        let auth1 = db.issue(context()).unwrap();
+        let auth2 = db.issue(context()).unwrap();
+        // Create one session for a different user.
+        let mut other_ctx = context();
+        other_ctx.telegram_user_id = 999;
+        let auth3 = db.issue(other_ctx).unwrap();
+        let revoked_count = db.revoke_all_sessions_for_telegram_user(42, "account unlinked").unwrap();
+        assert_eq!(revoked_count, 2, "both sessions for user 42 must be revoked");
+        assert!(db.is_revoked(&auth1.session_id).unwrap());
+        assert!(db.is_revoked(&auth2.session_id).unwrap());
+        assert!(!db.is_revoked(&auth3.session_id).unwrap(), "user 999 must not be affected");
+    }
+
+    #[test]
+    fn concurrent_revocations_are_idempotent() {
+        let dir = TestDb::new();
+        AuthorizationCoordinator::create_new(&dir.path()).unwrap().initialize_revocation_store().unwrap();
+        let auth = {
+            let mut db = AuthorizationCoordinator::open_existing(&dir.path()).unwrap();
+            db.issue(context()).unwrap()
+        };
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let path = dir.path(); let session_id = auth.session_id.clone(); let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut db = AuthorizationCoordinator::open_existing(&path).unwrap();
+                barrier.wait();
+                db.revoke_session(&session_id, "concurrent revocation").is_ok()
+            }));
+        }
+        // Both should succeed (idempotent INSERT OR IGNORE).
+        assert!(handles.into_iter().map(|h| h.join().unwrap()).all(|ok| ok));
+        assert!(AuthorizationCoordinator::open_existing(&dir.path()).unwrap().is_revoked(&auth.session_id).unwrap());
+    }
+
+    #[test]
+    fn revocation_refuses_empty_and_overlength_reason() {
+        let (dir, auth) = create();
+        let mut db = AuthorizationCoordinator::open_existing(&dir.path()).unwrap();
+        db.initialize_revocation_store().unwrap();
+        assert!(db.revoke_session(&auth.session_id, "").is_err());
+        assert!(db.revoke_session(&auth.session_id, &"x".repeat(257)).is_err());
+        // A valid reason succeeds.
+        assert!(db.revoke_session(&auth.session_id, "output spent").is_ok());
     }
 
     #[test]

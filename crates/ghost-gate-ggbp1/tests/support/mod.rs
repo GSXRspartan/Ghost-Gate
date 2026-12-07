@@ -243,7 +243,14 @@ pub fn server(policy: Ggbp1ChainPolicy, chain: Option<Arc<dyn Ggbp1ChainView>>) 
 }
 
 /// A server with the production-shaped policy (five confirmations, ten-minute tip age, operator
-/// node required) over `chain`.
+/// node required) over `chain`. Uses `new_for_tests` so the minimum output age guard is
+/// disabled (0 blocks); low-confirmation synthetic fixtures can still exercise claim logic.
+/// Production bridges call `new_authenticated` directly, which enforces the 100-block guard.
 pub fn authenticated_server(chain: Arc<ScriptedChain>) -> Ggbp1TestServer {
-    Ggbp1TestServer::new_authenticated(ESMERALDA_NETWORK, ESMERALDA_GENESIS_HASH, chain)
+    Ggbp1TestServer::new_for_tests(
+        ESMERALDA_NETWORK,
+        ESMERALDA_GENESIS_HASH,
+        Ggbp1ChainPolicy::esmeralda_authenticated_node(),
+        Some(chain as Arc<dyn Ggbp1ChainView>),
+    )
 }

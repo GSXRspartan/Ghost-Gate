@@ -18,7 +18,9 @@
 
 pub mod chain;
 pub mod challenge;
+pub mod rate_limit;
 pub mod server;
+pub mod telegram_binding;
 pub mod v3;
 
 pub use chain::{
@@ -32,9 +34,12 @@ pub use challenge::{
     decode_challenge, encode_challenge, gate_configuration_version, gate_id_bytes, origin_hash,
 };
 pub use server::{
-    GGBP1_CHAIN_CHECK_DEADLINE, GGBP1_OUTPUT_CLAIM_TTL_SECONDS, Ggbp1ChallengeRequest, Ggbp1ChallengeView, Ggbp1GateBinding,
-    Ggbp1ServerError, Ggbp1TestServer, Ggbp1TestVerdict,
+    GGBP1_CHAIN_CHECK_DEADLINE, GGBP1_MIN_OUTPUT_AGE_BLOCKS, GGBP1_OUTPUT_CLAIM_TTL_SECONDS,
+    Ggbp1ChallengeRequest, Ggbp1ChallengeView, Ggbp1GateBinding,
+    Ggbp1ServerError, Ggbp1TestServer, Ggbp1TestVerdict, MemoryOutputClaimStore, OutputClaimStore,
 };
+pub use rate_limit::{IpRateLimiter, RateLimitError};
+pub use telegram_binding::{TelegramBindingAction, TelegramBindingError, TelegramBoundGgbp1Challenge};
 pub use v3::{
     GGBP1_EXPERIMENTAL_VERSION, GGBP1_MAX_OUTPUTS, GGBP1_MAX_PROOF_BYTES,
     GGBP1_STANDARD_SCRIPT_BYTES, Ggbp1Challenge, Ggbp1Error, Ggbp1Proof, Ggbp1WireProof,
