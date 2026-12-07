@@ -106,6 +106,13 @@ fn load_in_state(
     session_id: &str,
     expected: AuthorizationState,
 ) -> Result<Authorization> {
+    // Fail closed on revocation before any state is read or moved. This is a no-op when the
+    // opt-in revocation store was never initialized, so non-revoking deployments are unaffected.
+    // Because both verify_proof and redeem enter through here, a revoked session is refused for
+    // verification and for redemption alike.
+    if db.is_revoked_if_enabled(session_id).map_err(|_| AdmissionError::Refused)? {
+        return Err(AdmissionError::Refused);
+    }
     let authorization = db.get(session_id).map_err(|_| AdmissionError::Refused)?;
     if authorization.state != expected {
         return Err(AdmissionError::Refused);
@@ -472,6 +479,42 @@ mod tests {
         assert!(redeem(&mut db, &BOT_KEY, local(), None, &sign_redeem_body(&BOT_KEY, &again), &again).is_err(),
             "an authorization must admit at most one person");
         assert_eq!(db.get(&session).unwrap().state, AuthorizationState::Redeemed);
+    }
+
+    /// Regression: once the opt-in revocation store is enabled, a session revoked after
+    /// verification but before redemption must fail closed at the admission entry point. Both
+    /// verify_proof and redeem enter through `load_in_state`, which now consults
+    /// `is_revoked_if_enabled`. The authorization record is left intact for audit; it simply
+    /// cannot admit anyone.
+    #[tokio::test]
+    async fn a_revoked_session_cannot_be_redeemed() {
+        let dir = TestDb::new();
+        let res = resource(7);
+        let policy = policy(&res);
+        let substate = substate_of(&res);
+        let (secret, public) = keypair();
+        let mut db = AuthorizationCoordinator::create_new(&dir.path()).unwrap();
+        db.initialize_bot_event_store().unwrap();
+        db.initialize_revocation_store().unwrap();
+
+        // Drive a session all the way to VERIFIED, exactly as the acceptance test does.
+        let session = open_session(&mut db, &policy, 1);
+        let challenge = challenge_for(&mut db, &session, &substate, now()).unwrap();
+        let request = sign_proof(&res, &substate, &challenge, &secret, &policy.gate_id);
+        let reader = FixedReader { promise: 50_000_000, auth_key: Some(key_bytes(&public)) };
+        verify_proof(&mut db, &reader, &session, &request, now()).await.unwrap();
+
+        // The operator revokes it (e.g. the Telegram account was unlinked).
+        db.revoke_session(&session, "account unlinked").unwrap();
+
+        // Redemption must now fail closed.
+        let body = redeem_body(&session);
+        assert!(
+            redeem(&mut db, &BOT_KEY, local(), None, &sign_redeem_body(&BOT_KEY, &body), &body).is_err(),
+            "a revoked session must not be redeemable",
+        );
+        // Non-destructive: the record is still VERIFIED, just un-admittable.
+        assert_eq!(db.get(&session).unwrap().state, AuthorizationState::Verified);
     }
 
     #[tokio::test]

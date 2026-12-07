@@ -155,7 +155,10 @@ impl AuthorizationCoordinator {
     }
 
     /// Explicit, non-destructive opt-in for session revocation in this same database.
-    /// No existing authorization record is changed. Revoked sessions fail `get()` with `Refused`.
+    /// No existing authorization record is changed: `get()` still returns the stored record so an
+    /// operator can audit a revoked session. Enforcement is fail-closed at the admission entry
+    /// point: `load_in_state` consults `is_revoked_if_enabled`, so once this store is initialized a
+    /// revoked session is refused for both verification and redemption.
     pub fn initialize_revocation_store(&mut self) -> Result<()> {
         self.connection.batch_execute(
             "BEGIN IMMEDIATE;
@@ -170,8 +173,8 @@ impl AuthorizationCoordinator {
     }
 
     /// Revoke a session by session id. The revocation table must be initialized first.
-    /// A revoked session fails `get()` immediately. Idempotent: revoking an already-revoked
-    /// session returns `Ok(())`.
+    /// The admission path refuses a revoked session (see `is_revoked_if_enabled`). Idempotent:
+    /// revoking an already-revoked session returns `Ok(())`.
     pub fn revoke_session(&mut self, session_id: &str, reason: &str) -> Result<()> {
         valid_id(session_id)?;
         if reason.is_empty() || reason.len() > 256 { return Err(CoordinatorError::Refused); }
@@ -224,6 +227,31 @@ impl AuthorizationCoordinator {
         valid_id(session_id)?;
         #[derive(QueryableByName)]
         struct Count { #[diesel(sql_type = diesel::sql_types::BigInt)] count: i64 }
+        let row: Count = diesel::sql_query("SELECT COUNT(*) AS count FROM revocations WHERE session_id = ?")
+            .bind::<Text, _>(session_id)
+            .get_result(&mut self.connection)
+            .map_err(|_| CoordinatorError::Storage)?;
+        Ok(row.count > 0)
+    }
+
+    /// Fail-closed revocation check for the admission path.
+    ///
+    /// Returns `true` if the session is revoked. Returns `false` when the revocation store was
+    /// never initialized — revocation is an opt-in feature, so a deployment that does not use it
+    /// behaves exactly as before. Unlike `is_revoked`, this never errors on a missing table, so it
+    /// is safe to call unconditionally before every admission decision.
+    pub fn is_revoked_if_enabled(&mut self, session_id: &str) -> Result<bool> {
+        valid_id(session_id)?;
+        #[derive(QueryableByName)]
+        struct Count { #[diesel(sql_type = diesel::sql_types::BigInt)] count: i64 }
+        let table: Count = diesel::sql_query(
+            "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'revocations'",
+        )
+        .get_result(&mut self.connection)
+        .map_err(|_| CoordinatorError::Storage)?;
+        if table.count == 0 {
+            return Ok(false);
+        }
         let row: Count = diesel::sql_query("SELECT COUNT(*) AS count FROM revocations WHERE session_id = ?")
             .bind::<Text, _>(session_id)
             .get_result(&mut self.connection)
@@ -636,6 +664,24 @@ mod tests {
         // Revoking again is idempotent.
         db.revoke_session(&auth.session_id, "duplicate revocation").unwrap();
         assert!(db.is_revoked(&auth.session_id).unwrap());
+    }
+
+    #[test]
+    fn is_revoked_if_enabled_is_fail_closed_and_opt_in() {
+        let (dir, auth) = create();
+        let mut db = AuthorizationCoordinator::open_existing(&dir.path()).unwrap();
+        // Opt-in: before the store is initialized the soft check never errors and never revokes,
+        // so existing non-revoking deployments behave exactly as before.
+        assert!(!db.is_revoked_if_enabled(&auth.session_id).unwrap());
+        db.initialize_revocation_store().unwrap();
+        // Enabled but nothing revoked yet.
+        assert!(!db.is_revoked_if_enabled(&auth.session_id).unwrap());
+        // After revocation the admission path's check reports it (fail closed).
+        db.revoke_session(&auth.session_id, "account unlinked").unwrap();
+        assert!(db.is_revoked_if_enabled(&auth.session_id).unwrap());
+        // A different, un-revoked session is still allowed.
+        let other = db.issue(context()).unwrap();
+        assert!(!db.is_revoked_if_enabled(&other.session_id).unwrap());
     }
 
     #[test]
