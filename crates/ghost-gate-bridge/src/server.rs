@@ -424,6 +424,8 @@ fn ggbp1_server_error(error: Ggbp1ServerError) -> Response {
         | Ggbp1ServerError::OutputClaimedByAnotherSubject
         | Ggbp1ServerError::Chain(_) => 409,
         Ggbp1ServerError::ClaimCapacity => 429,
+        // A claim-store outage must never read as a verdict: refuse with 503 so the caller retries.
+        Ggbp1ServerError::ClaimStorageUnavailable => 503,
         Ggbp1ServerError::DuplicateCommitment => 400,
         Ggbp1ServerError::ZeroThreshold
         | Ggbp1ServerError::InvalidSubjectKey

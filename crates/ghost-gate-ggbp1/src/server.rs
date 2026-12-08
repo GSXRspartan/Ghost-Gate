@@ -143,6 +143,8 @@ pub enum Ggbp1ServerError {
     OutputClaimedByAnotherSubject,
     #[error("too many outstanding GGBP-1 output claims")]
     ClaimCapacity,
+    #[error("the output-claim store is unavailable")]
+    ClaimStorageUnavailable,
     #[error(transparent)]
     ChallengeCodec(#[from] ChallengeError),
     #[error(transparent)]
@@ -173,31 +175,56 @@ struct OutputClaim {
     expires_at_unix_seconds: u64,
 }
 
-/// Pluggable claim storage. The in-memory default is used in tests and the non-authorizing Lab.
-/// A bridge that needs durability across restarts injects a SQLite-backed implementation.
-/// All operations are synchronous and taken under the `ServerState` mutex.
-pub trait OutputClaimStore: Send + Sync {
-    /// Attempt to claim `commitments` for `subject_key`. Returns `Err(OutputClaimedByAnotherSubject)`
-    /// if any commitment is already claimed by a different subject within the claim window, or
-    /// `Err(ClaimCapacity)` if the store is full. The check and insert are atomic within the lock.
+/// Pluggable, durable output-claim storage.
+///
+/// The submission path records a claim for every output whose proof reached a claim-recording
+/// evidence state, so a second subject cannot reuse an output that already backed a positive-shaped
+/// verdict within the claim window. The default [`MemoryOutputClaimStore`] is process-local; a
+/// deployment that needs the claim set to survive a restart injects a durable implementation (the
+/// bridge's `SqliteOutputClaimStore`) via [`Ggbp1TestServer::with_claim_store`].
+///
+/// `try_claim` is the only operation the submission path calls. It runs synchronously under the
+/// server's `ServerState` mutex, so a single process serializes claims; a durable store shared by
+/// multiple processes is additionally responsible for its own cross-process atomicity.
+///
+/// Only `Send` is required, not `Sync`: the store is reached only through the `&mut` behind the
+/// state mutex, and a durable backend may hold a `!Sync` database handle.
+pub trait OutputClaimStore: Send {
+    /// Atomically: expire stale claims, reject any cross-subject conflict, enforce the capacity
+    /// bound, then bind every commitment in `commitments` to `subject_key` for the store's TTL. The
+    /// same subject re-proving the same output is allowed and refreshes that claim's expiry.
+    ///
+    /// Returns `Err(OutputClaimedByAnotherSubject)` if any commitment is held by a different subject
+    /// within the window, `Err(ClaimCapacity)` if the store is full, or
+    /// `Err(ClaimStorageUnavailable)` if the backing store cannot complete the operation. The check
+    /// and the insert are one atomic unit: on any error, nothing is recorded.
     fn try_claim(
         &mut self,
         commitments: &[[u8; 32]],
         subject_key: [u8; 32],
         now_unix_seconds: u64,
     ) -> Result<(), Ggbp1ServerError>;
-
-    /// True if any live (non-expired) claim exists for `commitment` with a different subject key.
-    fn is_claimed_by_another(&self, commitment: &[u8; 32], subject_key: [u8; 32], now_unix_seconds: u64) -> bool;
 }
 
-/// In-memory claim store. Lost on process restart; sufficient for the non-authorizing Lab.
+/// In-memory claim store: fast, process-local, lost on restart. The default backend, used by tests
+/// and by a single-process non-authorizing Lab. TTL and capacity are configurable so a test can
+/// exercise expiry without waiting a real day.
 pub struct MemoryOutputClaimStore {
     claims: BTreeMap<[u8; 32], OutputClaim>,
+    ttl_seconds: u64,
+    capacity: usize,
+}
+
+impl MemoryOutputClaimStore {
+    /// A store with an explicit claim TTL and capacity bound.
+    pub fn new(ttl_seconds: u64, capacity: usize) -> Self {
+        Self { claims: BTreeMap::new(), ttl_seconds, capacity }
+    }
 }
 
 impl Default for MemoryOutputClaimStore {
-    fn default() -> Self { Self { claims: BTreeMap::new() } }
+    /// The server defaults: a 24-hour claim window and the 4096-claim cap.
+    fn default() -> Self { Self::new(GGBP1_OUTPUT_CLAIM_TTL_SECONDS, MAX_OUTPUT_CLAIMS) }
 }
 
 impl OutputClaimStore for MemoryOutputClaimStore {
@@ -215,26 +242,26 @@ impl OutputClaimStore for MemoryOutputClaimStore {
         }
         let new_claims = commitments.iter()
             .filter(|c| !self.claims.contains_key(*c)).count();
-        if self.claims.len() + new_claims > MAX_OUTPUT_CLAIMS {
+        if self.claims.len() + new_claims > self.capacity {
             return Err(Ggbp1ServerError::ClaimCapacity);
         }
-        let expires_at = now_unix_seconds.saturating_add(GGBP1_OUTPUT_CLAIM_TTL_SECONDS);
+        let expires_at = now_unix_seconds.saturating_add(self.ttl_seconds);
         for c in commitments {
             self.claims.insert(*c, OutputClaim { subject_key, expires_at_unix_seconds: expires_at });
         }
         Ok(())
     }
-
-    fn is_claimed_by_another(&self, commitment: &[u8; 32], subject_key: [u8; 32], now_unix_seconds: u64) -> bool {
-        self.claims.get(commitment)
-            .is_some_and(|c| c.subject_key != subject_key && c.expires_at_unix_seconds > now_unix_seconds)
-    }
 }
 
-#[derive(Default)]
 struct ServerState {
     challenges: BTreeMap<[u8; 32], ChallengeEntry>,
-    output_claims: BTreeMap<[u8; 32], OutputClaim>,
+    claims: Box<dyn OutputClaimStore>,
+}
+
+impl ServerState {
+    fn new(claims: Box<dyn OutputClaimStore>) -> Self {
+        Self { challenges: BTreeMap::new(), claims }
+    }
 }
 
 /// The test-gate server. Its only chain view is explicitly diagnostic unless the caller
@@ -322,10 +349,20 @@ impl Ggbp1TestServer {
             genesis_hash,
             policy,
             chain,
-            state: Mutex::new(ServerState::default()),
+            state: Mutex::new(ServerState::new(Box::new(MemoryOutputClaimStore::default()))),
             verify_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFICATIONS)),
             min_output_age_blocks: 0,
         }
+    }
+
+    /// Replace the output-claim store. Intended for construction time, before any challenge is
+    /// issued; it resets challenge state. The default is an in-memory store; a deployment that
+    /// needs claims to survive a restart injects a durable store (the bridge's
+    /// `SqliteOutputClaimStore`) here. The chain-evidence policy, network and genesis are
+    /// unchanged, so the injected store does not alter which proofs record a claim.
+    pub fn with_claim_store(mut self, store: Box<dyn OutputClaimStore>) -> Self {
+        self.state = Mutex::new(ServerState::new(store));
+        self
     }
 
     pub fn network(&self) -> u8 {
@@ -511,7 +548,7 @@ impl Ggbp1TestServer {
                 entry.lifecycle = ChallengeLifecycle::Redeemed;
             }
             if evidence_state.may_record_output_claim() && outputs_old_enough {
-                state.claim_outputs(&commitments, subject_key, now_unix_seconds)?;
+                state.claims.try_claim(&commitments, subject_key, now_unix_seconds)?;
             }
         }
 
@@ -552,44 +589,6 @@ impl Ggbp1TestServer {
                 entry.lifecycle = ChallengeLifecycle::Active;
             }
         }
-    }
-}
-
-impl ServerState {
-    /// Binds each commitment to `subject_key` for the claim window. The same subject may prove
-    /// the same output again (a reload, a retry, a new challenge); a different subject may not
-    /// until the claim lapses. The check and the insert happen under one lock, so two concurrent
-    /// proofs by different subjects cannot both claim an output.
-    fn claim_outputs(
-        &mut self,
-        commitments: &[[u8; 32]],
-        subject_key: [u8; 32],
-        now_unix_seconds: u64,
-    ) -> Result<(), Ggbp1ServerError> {
-        self.output_claims
-            .retain(|_, claim| claim.expires_at_unix_seconds > now_unix_seconds);
-        if commitments.iter().any(|commitment| {
-            self.output_claims
-                .get(commitment)
-                .is_some_and(|claim| claim.subject_key != subject_key)
-        }) {
-            return Err(Ggbp1ServerError::OutputClaimedByAnotherSubject);
-        }
-        let new_claims = commitments
-            .iter()
-            .filter(|commitment| !self.output_claims.contains_key(*commitment))
-            .count();
-        if self.output_claims.len() + new_claims > MAX_OUTPUT_CLAIMS {
-            return Err(Ggbp1ServerError::ClaimCapacity);
-        }
-        let expires_at_unix_seconds = now_unix_seconds.saturating_add(GGBP1_OUTPUT_CLAIM_TTL_SECONDS);
-        for commitment in commitments {
-            self.output_claims.insert(
-                *commitment,
-                OutputClaim { subject_key, expires_at_unix_seconds },
-            );
-        }
-        Ok(())
     }
 }
 

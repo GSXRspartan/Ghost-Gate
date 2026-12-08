@@ -2964,7 +2964,9 @@ name = "ghost-gate-ggbp1"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "diesel",
  "hex",
+ "libsqlite3-sys",
  "rand 0.10.3",
  "sha2 0.10.9",
  "tari_crypto",

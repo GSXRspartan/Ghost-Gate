@@ -17,6 +17,10 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
+# Durable output-claim storage. Same SQLite stack and version as the bridge's
+# AuthorizationCoordinator so the whole workspace links one libsqlite3.
+diesel = { version = "2.3.13", default-features = false, features = ["sqlite"] }
+libsqlite3-sys = { version = "0.30", features = ["bundled"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

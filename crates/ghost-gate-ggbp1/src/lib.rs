@@ -18,6 +18,7 @@
 
 pub mod chain;
 pub mod challenge;
+pub mod claim_store_sqlite;
 pub mod rate_limit;
 pub mod server;
 pub mod telegram_binding;
@@ -38,6 +39,7 @@ pub use server::{
     Ggbp1ChallengeRequest, Ggbp1ChallengeView, Ggbp1GateBinding,
     Ggbp1ServerError, Ggbp1TestServer, Ggbp1TestVerdict, MemoryOutputClaimStore, OutputClaimStore,
 };
+pub use claim_store_sqlite::SqliteOutputClaimStore;
 pub use rate_limit::{IpRateLimiter, RateLimitError};
 pub use telegram_binding::{TelegramBindingAction, TelegramBindingError, TelegramBoundGgbp1Challenge};
 pub use v3::{

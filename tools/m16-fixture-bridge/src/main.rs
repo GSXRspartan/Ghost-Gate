@@ -237,7 +237,7 @@ async fn main() -> anyhow::Result<()> {
         // CHAIN_STATE_REPORTED_UNTRUSTED but never CHAIN_STATE_VERIFIED.  When the env var is
         // absent the server verifies cryptography only (CRYPTOGRAPHY_VALID_CHAIN_UNVERIFIED).
         // Neither path is authorizing: authorized=false and session=null in every verdict.
-        let chain_server = if let Ok(endpoint) = std::env::var("GG_GGBP1_CHAIN_ENDPOINT") {
+        let mut chain_server = if let Ok(endpoint) = std::env::var("GG_GGBP1_CHAIN_ENDPOINT") {
             use ghost_gate_minotari::ggbp1_chain_view::RemoteBaseNodeGgbp1ChainView;
             let view = RemoteBaseNodeGgbp1ChainView::connect(
                 &endpoint,
@@ -260,6 +260,32 @@ async fn main() -> anyhow::Result<()> {
                 ghost_gate_ggbp1::ESMERALDA_GENESIS_HASH,
             )
         };
+        // Durable claim storage is opt-in and explicit. When GG_GGBP1_CLAIMS_DB names a file the
+        // diagnostic backend records output claims in a transactional SQLite store that survives a
+        // restart; otherwise claims stay in the process-local in-memory store (lost on restart).
+        // The deployed Lab does not set this variable, so its behaviour is unchanged. A store
+        // outage is a refusal, never a successful verdict.
+        if let Ok(claims_db) = std::env::var("GG_GGBP1_CLAIMS_DB") {
+            let ttl = std::env::var("GG_GGBP1_CLAIM_TTL_SECONDS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(ghost_gate_ggbp1::GGBP1_OUTPUT_CLAIM_TTL_SECONDS);
+            let capacity = std::env::var("GG_GGBP1_CLAIM_CAPACITY")
+                .ok()
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(1_000_000);
+            let store = ghost_gate_ggbp1::SqliteOutputClaimStore::open_or_create(
+                std::path::Path::new(&claims_db),
+                ghost_gate_ggbp1::ESMERALDA_NETWORK,
+                ttl,
+                capacity,
+            )
+            .map_err(|e| anyhow!("GGBP-1 claim store at {claims_db}: {e}"))?;
+            chain_server = chain_server.with_claim_store(Box::new(store));
+            println!("  GGBP-1 claim store: durable SQLite at {claims_db} (ttl {ttl}s, capacity {capacity})");
+        } else {
+            println!("  GGBP-1 claim store: in-memory (claims do not survive restart)");
+        }
         bridge.ggbp1_test = Some(std::sync::Arc::new(chain_server));
         if let Ok(value) = std::env::var("GG_GGBP1_ORIGIN_HASH") {
             let bytes = hex::decode(value.trim())?;
